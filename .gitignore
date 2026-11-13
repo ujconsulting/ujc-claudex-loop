@@ -41,3 +41,6 @@ docs/plans/
 # Sicherungskopien (*.bak, *.bak-JJMMTT u. a.) gehoeren nie ins Repo
 *.bak
 *.bak-*
+
+# Project memory holds internal working notes - never in this public repo
+/.claude/memory/
