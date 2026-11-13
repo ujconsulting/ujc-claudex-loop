@@ -37,3 +37,7 @@ docs/self-review/
 # oeffentlich belegt werden soll, wandert als Destillat nach docs/audit/.
 docs/todos/
 docs/plans/
+
+# Sicherungskopien (*.bak, *.bak-JJMMTT u. a.) gehoeren nie ins Repo
+*.bak
+*.bak-*
