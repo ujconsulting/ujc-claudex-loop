@@ -356,9 +356,9 @@ class MeasuredVersionTests(unittest.TestCase):
         self.assertNotIn("@openai/codex@latest", source)
 
     def test_version_and_defaults(self):
-        self.assertEqual(codex_ro.WRAPPER_VERSION, "2.7.2")  # 2.7.2: bounded, symlink-safe lock diagnostics
+        self.assertEqual(codex_ro.WRAPPER_VERSION, "2.7.3")  # 2.7.3: default effort high; 2.7.2: bounded, symlink-safe lock diagnostics
         self.assertEqual(codex_ro.DEFAULT_MODEL, "gpt-6.1-sol")
-        self.assertEqual(codex_ro.parse_args(["--prompt", "x", "--out-file", "o"]).effort, "medium")
+        self.assertEqual(codex_ro.parse_args(["--prompt", "x", "--out-file", "o"]).effort, "high")
 
 
 # --- I: isolation -----------------------------------------------------------------
@@ -604,14 +604,14 @@ class DefaultModelMainTests(_Dir, unittest.TestCase):
         with _Run(version="0.162.1") as run:
             self.assertEqual(self._main(), 0)
         self.assertEqual(self._model_and_effort(run.calls[-1]),
-                         ("gpt-6.1-sol", "model_reasoning_effort=medium"))
+                         ("gpt-6.1-sol", "model_reasoning_effort=high"))
 
     def test_a_default_resume_passes_the_new_model_too(self):
         with _Run(version="0.162.1") as run:
             self.assertEqual(self._main("--resume", "01a00000-0000-7000-8000-000000000000"), 0)
         cmd = run.calls[-1]
         self.assertIn("resume", cmd)
-        self.assertEqual(self._model_and_effort(cmd), ("gpt-6.1-sol", "model_reasoning_effort=medium"))
+        self.assertEqual(self._model_and_effort(cmd), ("gpt-6.1-sol", "model_reasoning_effort=high"))
 
     def test_an_older_prerelease_or_unreadable_cli_refuses_before_anything_exists(self):
         for version in ("0.156.0", "0.162.0", "0.162.1-alpha.1", None):

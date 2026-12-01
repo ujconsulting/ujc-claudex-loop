@@ -90,8 +90,10 @@ DEFAULTS = {
             # gpt-5.6-terra was superseded by gpt-6-sol (2026-09-22), and gpt-6-sol by
             # gpt-6.1-sol (2026-10-10/11, measured on codex-cli 0.162.1). A real
             # plan-review round took ~4:48 min at medium (gpt-6-sol, 0.156.0).
+            # Since 2026-11-14 the standard for every Codex run is gpt-6.1-sol at
+            # effort high (decision of the client); high needs the 600 s timeout watched.
             "model": "gpt-6.1-sol",
-            "effort": "medium",
+            "effort": "high",
             "sandbox": "read-only",
             # Per-role overrides of model and effort only. The sandbox is not
             # overridable here: an adversary role stays read-only whatever the
@@ -99,7 +101,7 @@ DEFAULTS = {
             "roles": {
                 # Same values as the actor since 2026-09-30, kept as its OWN entry
                 # so the exposure pass can be set apart again without a code change.
-                "exposure-review": {"model": "gpt-6.1-sol", "effort": "medium"},
+                "exposure-review": {"model": "gpt-6.1-sol", "effort": "high"},
             },
         },
         "claude": {"fresh_subagent": True},

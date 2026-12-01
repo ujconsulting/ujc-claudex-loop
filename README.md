@@ -40,6 +40,7 @@ At the fork point (2026-08-24, upstream commit `f8c111d`) the project was **thre
 | **Codex quota runs out** | The loop dead-ends | Quota check, fallback reviewer chain (LM Studio, Ollama, OpenRouter, …), never automatic, egress allowlist fails closed | 2.2.0 |
 | **Post-build inspection** | A cross-inspection when Claude builds | Its own inspector prompt (acceptance criteria, every changed file in full, tests that only confirm the code), up to **2 rounds**, judged on the **staged tree** (`git write-tree`); [`tree_check.py`](./scripts/tree_check.py) lets nothing into the commit but the log and the gate marker | 2026-10 |
 | **Acceptance gate** | — | [`code-review`](#beyond-the-plan): `DOD` · `QUALITY` · `SECURITY` · `DOCS` · `TESTS`, up to **2 rechecks**, a separate **exposure pass** for anything that faces the network, Claude's `security-review` as an advisory pre-filter. Every plan carries `claudex-gate: pending; due-after: <step>`, and a commit hook reminds you while it is open | 2026-09 |
+| **Attack classes** | "security holes" in one sentence | Ten classes AC1–AC10 (stored XSS, IDOR, forced browsing, secrets in the bundle, row-level security, prompt injection, mass assignment, brute force, secrets in Git, uploads) asked in every exposure pass and plan review; every plan carries a network-surface table with required test templates ([`docs/attack-classes.md`](./docs/attack-classes.md)); a coverage check ([`attack_classes.py`](./scripts/attack_classes.py)) proves each class is answered and nothing contradicts the verdict — form, not truth. Secret scans only through the plugin's rules, no history scan on the host | 2.9.0 |
 | **Codebase without review history** | — | [`audit`](#beyond-the-plan): sliced first-pass review, deterministic tools first, numbered lines, exposure session per exposed component, a **baseline** so later reviews judge only the delta | 2026-08 |
 | **Security hunt** | — | `audit` Step 3c after Cloudflare's `security-audit`: pinned, byte-verified skill snapshot, frozen redacted input, hunters **without tools**, every finding verified cold by the other model, append-only ledger | 2026-10 |
 | **Documentation debt** | — | `docs-backfill`: Claude writes docstrings, a fresh read-only session grades whether they are *true* | 2026-09 |
@@ -66,14 +67,14 @@ flowchart LR
     P --> C["⚔️ PLAN REVIEW<br>the adversary attacks it<br>in a read-only sandbox"]
     C -- REVISE --> R["the producer arbitrates<br>and revises"]
     R -- same session --> C
-    C -- APPROVED --> S["✍️ You sign off"]
+    C -- "APPROVED +<br>AC1–AC10 block complete" --> S["✍️ You sign off"]
     C -. MAX_ROUNDS:<br>you break the tie .-> S
     S -. optional .-> D["🔨 BUILD<br>one model writes<br>in sandbox"]
     D --> T["⚙️ PROOF RUN<br>in sandbox"]
     T --> I["🔬 CROSS-INSPECT<br>the other model<br>grades the diff"]
     I --> G["✅ You approve<br>the final diff"]
     I -. default on,<br>a skip is logged .-> V["🧪 ACCEPTANCE GATE<br>dod · quality · security<br>+ docs · tests"]
-    V -. facing the network:<br>then it is required .-> X["🛡️ EXPOSURE PASS<br>own model, own effort<br>SAFE / UNSAFE"]
+    V -. facing the network:<br>then it is required .-> X["🛡️ EXPOSURE PASS<br>own model, own effort<br>AC1–AC10 coverage check<br>SAFE / UNSAFE / INCOMPLETE"]
     V --> G
     X --> G
     classDef producer fill:#d97757,stroke:#7a3a24,color:#fff
@@ -142,7 +143,7 @@ roles:
   plan-review: codex    # Dual draft:  plan: [claude, codex] + plan-review: cross
   build: claude
   code-review: codex
-  exposure-review: codex   # second grader of build — gpt-6.1-sol/medium by default, see ROLES.md
+  exposure-review: codex   # second grader of build — gpt-6.1-sol/high by default, see ROLES.md
   docs: claude
   docs-review: codex
   audit: codex
@@ -162,13 +163,13 @@ The diagram under [Why](#why) is the whole loop on one page. Below, each part on
 
 ```mermaid
 flowchart TD
-    P["PLAN.md<br>read once, hashed, inlined"] --> W["codex_ro.py<br>read-only, isolated,<br>--expect-workdir"]
-    W --> V{"verdict file +<br>wrapper exit"}
-    V -- "exit 3 / 4, empty,<br>no verdict line" --> INV["INVALID round<br>logged, you decide"]
-    V -- "VERDICT: REVISE" --> A["producer arbitrates<br>accepts or rejects,<br>reason logged"]
+    P["PLAN.md<br>copied once (plan-sent-rN),<br>hashed, inlined"] --> W["codex_ro.py<br>read-only, isolated,<br>--expect-workdir"]
+    W --> V{"coverage check<br>attack_classes.py check:<br>AC1–AC10, form not truth"}
+    V -- "exit 3 / 4, empty,<br>no-review" --> INV["INVALID round<br>logged, you decide"]
+    V -- "REVISE, or the<br>block is incomplete" --> A["producer arbitrates<br>accepts or rejects,<br>reason logged"]
     A --> RV["revise PLAN.md<br>every superseded passage too"]
     RV -- "same Codex thread,<br>round + 1" --> W
-    V -- "VERDICT: APPROVED" --> S["you sign off<br>claudex-gate: pending"]
+    V -- "APPROVED +<br>block complete" --> S["you sign off<br>sent copy compared<br>claudex-gate: pending"]
     A -. "MAX_ROUNDS reached" .-> S
     V -. "quota out" .-> FB["fallback protocol<br>wait / switch / skip"]
     classDef producer fill:#d97757,stroke:#7a3a24,color:#fff
@@ -181,7 +182,7 @@ flowchart TD
     class P artifact
 ```
 
-Every round is recorded in `PLAN-REVIEW-LOG.md` before the next one starts. A round counts only with a non-empty answer whose last line is a verdict; an exit 3 (the reviewer read nothing) or exit 4 (the turn was not read-only) is invalid whatever it says.
+Every round is recorded in `PLAN-REVIEW-LOG.md` before the next one starts. A round counts only with a non-empty answer whose closing block — one line per attack class AC1–AC10, then the verdict — passes `attack_classes.py check`; an `APPROVED` with an incomplete block counts as `REVISE`; an exit 3 (the reviewer read nothing) or exit 4 (the turn was not read-only) is invalid whatever it says.
 
 ### After the build — inspection, acceptance gate, commit
 
@@ -245,19 +246,20 @@ Nothing Codex writes reaches the working tree before Claude has read it. There i
 ```mermaid
 flowchart LR
     D["diff vs BASE_REF<br>+ plan + baseline"] --> PF["security-review<br>pre-filter, advisory,<br>never a verdict"]
-    PF --> SC["scanners<br>gitleaks --redact,<br>grype, hadolint, actionlint"]
+    PF --> SC["scanners<br>scan-verdict (gitleaks, plugin rules),<br>grype, hadolint, actionlint"]
     SC --> CR["fresh Codex session<br>numbered lines in,<br>findings out"]
     CR --> VL["verdict lines<br>DOD · QUALITY · SECURITY<br>· DOCS · TESTS"]
     D --> CL{"faces the<br>network?"}
-    CL -- "yes or unclear" --> EX["exposure pass<br>exposure-review role"]
-    EX --> EV["EXPOSURE:<br>SAFE / UNSAFE"]
+    CL -- "yes or unclear" --> EX["exposure pass<br>exposure-review role<br>AC1–AC10 catalogue"]
+    EX --> CK["coverage check<br>one format rerun at most"]
+    CK --> EV["EXPOSURE:<br>SAFE / UNSAFE / INCOMPLETE"]
     VL --> AR["producer arbitrates,<br>fixes, rechecks ≤ 2"]
     EV --> AR
     classDef producer fill:#d97757,stroke:#7a3a24,color:#fff
     classDef adversary fill:#10a37f,stroke:#0a6b54,color:#fff
     classDef artifact fill:#3d3d3d,stroke:#6b6b6b,color:#fff
     class PF,AR producer
-    class CR,VL,EX,EV adversary
+    class CR,VL,EX,CK,EV adversary
     class D artifact
 ```
 
@@ -270,7 +272,7 @@ flowchart TD
     R["repository<br>no diff, no plan"] --> SL["slices<br>excluded rest reported"]
     SL --> T["deterministic tools first<br>linters, scanners"]
     T --> RS["one read-only session per slice<br>security · quality · docs<br>· tests · rules"]
-    SL --> EXC["exposed components"] --> ES["one exposure session each"]
+    SL --> EXC["exposed components"] --> ES["one exposure session each<br>AC1–AC10 coverage check<br>SAFE / UNSAFE / INCOMPLETE"]
     RS --> BL["baseline<br>docs/audit/DATE-baseline.md"]
     ES --> BL
     SL -. "SECURITY_HUNT=quick / standard / deep" .-> HS["frozen, redacted snapshot<br>pinned Cloudflare skill"]
@@ -437,6 +439,10 @@ Everything is written up with its verification in
 [`docs/audit/2026-08-30-baseline.md`](./docs/audit/2026-08-30-baseline.md) — including
 the findings that were **rejected**, and where a reviewer's advice was deliberately not
 followed.
+
+## Upgrading to 2.9.0 — attack classes AC1–AC10 and a coverage check
+
+Exposure passes and plan reviews now ask ten attack classes by name and end in a fixed closing block (`AC1: <status> — <evidence>` … `AC10`, for exposure also `Checked:`, then the one verdict line). `scripts/attack_classes.py check` decides from that block (`DECISION: accept|revise|rerun|unsafe|no-review`); an `APPROVED` or `SAFE` with an incomplete block no longer counts. **Existing plans need the new section `## Network surface and attack classes`** — a plan without it gets a `gap` and therefore a `REVISE` on its next review, on purpose. The fallback adapter has a new attack-class mode (`--attack-classes plan|exposure`, exit 5 = received but incomplete), and plan and exposure rounds start only the plugin's own adapter: a modified `tools/fallback_review.py` or `scripts/fallback_review.py` in a repo blocks the fallback until you confirm the switch with `fallback_adapter_switch_ok: <repo path>` in `~/.claude/claudex.yaml`. `audit` no longer recommends `gitleaks git` on the host (it runs the repository's `textconv` drivers); secret scans go through `attack_classes.py scan-verdict`. CodeRabbit as third reviewer runs only after a clean scan and only on request. Update the copies of `tools/fallback_review.py` with `wrapper_drift.py --repo . --update --update-optional --private-root <your projects folder>` (read the diff first).
 
 ## Upgrading to 2.7.2 — lock diagnostics, fallback locks, an immutable review mirror
 
@@ -638,7 +644,7 @@ with everything in place.
 - **Docker** (Docker Desktop, Linux engine) and the `python-test` image, built once by a human from `config/sandbox/python-test.Dockerfile` — the build command is in the Dockerfile header and in `docs/betrieb.md`. Tests, coverage and proof runs of a reviewed repository execute only there; without Docker or the image those steps are refused, there is no host fallback.
 - **Authenticated** — `codex login` once (any ChatGPT account: Free/Plus/Pro/Max)
 - **Model and effort come from the roles, not from your Codex config** —
-  `python scripts/claudex_roles.py --spec <role>` resolves them (`gpt-6.1-sol/medium` for
+  `python scripts/claudex_roles.py --spec <role>` resolves them (`gpt-6.1-sol/high` for
   every reviewing role, the exposure pass included) and the review skills
   pass them to the wrapper; override per role in `.claudex.yaml` ([ROLES.md](ROLES.md)).
   `build` also resolves model and effort through the role configuration. Avoid the
@@ -672,7 +678,7 @@ with everything in place.
 
 Pass e.g. `rounds=3` when invoking to override.
 
-⛔ **Why `gpt-6.1-sol`/`medium`:** it superseded `gpt-6-sol` on 2026-10-10 (measured on codex-cli 0.162.1: a read-only call really executed a command). `gpt-6-sol` had superseded `gpt-5.6-terra` on 2026-09-22, and a real
+⛔ **Why `gpt-6.1-sol`/`high`:** since 2026-11-14 the client's standard for every Codex run is `gpt-6.1-sol` at effort `high` (it was `medium` before; `high` is not measured here, so watch the round time against the 600 s timeout, exit 124). The model superseded `gpt-6-sol` on 2026-10-10 (measured on codex-cli 0.162.1: a read-only call really executed a command). `gpt-6-sol` had superseded `gpt-5.6-terra` on 2026-09-22, and a real
 plan-review round took ~4:48 min with it on codex-cli 0.156.0 — inside the 600 s timeout. (The
 earlier pin to `terra` existed because on 2026-08-30 `gpt-5.6-sol` at high effort ran into
 that ceiling.) A pin works fine under ChatGPT auth — only the older `*-codex` slugs are rejected.
@@ -683,7 +689,7 @@ The loop must not dead-end when Codex hits its usage limit mid-review ([#7](http
 
 - `scripts/review_mirror.py` — for repositories on a network share (Windows): the Codex sandbox's restricted token is refused access to shares (measured 2026-11-02: `S:\`, `O:\`, UNC → access denied, while the run still ends with exit 0 and a verdict). The script copies exactly the paths listed in the repository's `.codex/review-scope.txt` into a new, immutable generation under `%LOCALAPPDATA%\codex-review\<repo>-<hash>\` and prints `MIRROR=<path>`; the wrapper is started in exactly that path. It follows no links (robocopy `/XJ`), refuses `.git`, `.env*` and Windows path aliases, writes a receipt with a file manifest last, and offers `--verify` and `--prune`. What is not listed never reaches the mirror; no scope file, nothing copied (exit 2). The Codex read-only sandbox can still read other local files, older generations included — prune after narrowing a scope. Details in [docs/betrieb.md](./docs/betrieb.md) section 2b.
 - `scripts/codex_usage.py` — remaining 5-hour/weekly quota + reset times, read from Codex's local session rollouts (no API call). Checked before round 1 and consulted on any mid-loop failure.
-- `scripts/fallback_review.py` — an optional substitute reviewer over any OpenAI-compatible endpoint (LM Studio and Ollama locally, OpenRouter, OpenAI, Gemini, Anthropic), configured via git-ignored `.env` profiles ([.env.example](./.env.example)); `--check` preflights every provider (reachability, auth, remaining OpenRouter credits) and `--chain` walks the configured order to the first viable one, reporting every skip. Env contract: `CLAUDEX_REVIEWERS=<name,name,…>` (chain order) plus per profile `CLAUDEX_REVIEWER_<NAME>_BASE_URL`, `_MODEL`, and `_API_KEY_ENV` (name of the variable holding the key; optional `_API_KEY` inline works but warns, optional `_TEMPERATURE`/`_MAX_TOKENS`/`_TIMEOUT`). It sees only the plan text — read-only by construction, no vendor sandbox to audit — rejects rubber-stamp approvals (round-1 APPROVED with fewer than 3 findings is invalid), and binds every verdict to the plan's SHA256.
+- `scripts/fallback_review.py` — an optional substitute reviewer over any OpenAI-compatible endpoint (LM Studio and Ollama locally, OpenRouter, OpenAI, Gemini, Anthropic), configured via git-ignored `.env` profiles ([.env.example](./.env.example)); `--check` preflights every provider (reachability, auth, remaining OpenRouter credits) and `--chain` walks the configured order to the first viable one, reporting every skip. Env contract: `CLAUDEX_REVIEWERS=<name,name,…>` (chain order) plus per profile `CLAUDEX_REVIEWER_<NAME>_BASE_URL`, `_MODEL`, and `_API_KEY_ENV` (name of the variable holding the key; optional `_API_KEY` inline works but warns, optional `_TEMPERATURE`/`_MAX_TOKENS`/`_TIMEOUT`). It sees only the plan text — read-only by construction, no vendor sandbox to audit — rejects rubber-stamp approvals in the legacy modes (DoD, docs, a plan prompt without the attack-class questions: round-1 APPROVED with fewer than 3 findings is invalid; in the attack-class modes a complete closing block is required instead), and binds every verdict to the plan's SHA256. Plan and exposure rounds always run the plugin's own copy, `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`.
 - The rules: a switch is **never automatic and never silent** — on confirmed exhaustion the loop halts and the user picks *wait* (resume the same thread after reset), *switch* (fallback rounds are labeled in the log; the approval is weaker and the log says so), or *skip* (plan goes to sign-off marked not cross-reviewed).
 
 With no `.env` profiles configured, nothing changes — Codex stays the only reviewer and the loop behaves exactly as before.
@@ -713,7 +719,7 @@ Path arguments are confined, and **write targets more tightly than reads**: the 
 **`--expect-workdir DIR`: the scope is asserted, never selected.** The working directory decides more than what gets reviewed — it decides which `AGENTS.md` Codex loads into the prompt unasked, so it is itself an egress parameter, and until 2.5.0 nothing displayed it. Incident 2026-09-11: eight review rounds ran with the wrapper's cwd in a production documentation repo instead of the intended throwaway one, and nothing said so. `DIR` must be an **absolute** path; the wrapper compares it against its own working directory and refuses — exit 2 — on any difference, before Codex is located, before any file is created, and before the previous round's verdict file is deleted. It is an **ASSERTION, not a SELECTOR**: it can only refuse, it never changes where Codex runs (default: unset, behaviour as in 2.4.0). Every other spelling of the same place is refused on purpose — a symlink or junction alias, an 8.3 short name, a `subst`/mapped-drive alias, a working directory itself reached through a link. The value is compared **as typed**: case and slash direction (Windows) and one trailing separator are the only tolerance, so `<cwd>\sub\..`, a trailing dot or space and a drive-rooted `\repo` are refused like any alias (the first build ran the value through `abspath()` and accepted all of them — found by the closing review gate, not by the tests). A relative value, `.`, an empty value, or any UNC/device path (`\\srv\share`, `//srv/share`, `\\?\…`) is refused before the filesystem is touched at all. A mapped network drive is not recognised as a network path — an accepted residual risk. The wrapper's header now always names the directory it actually ran in:
 
 ```
-# codex read-only | exec (new) | gpt-6.1-sol/medium | timeout 600s | wrapper 2.6.1
+# codex read-only | exec (new) | gpt-6.1-sol/high | timeout 600s | wrapper 2.6.1
 #   cwd: D:\…\throwaway-repo   (git repo)
 #   codex-cli 0.162.1
 ```

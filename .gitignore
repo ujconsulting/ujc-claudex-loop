@@ -44,3 +44,6 @@ docs/plans/
 
 # Project memory holds internal working notes - never in this public repo
 /.claude/memory/
+/graphify-out/
+/graphify-out/
+/graphify-out/

@@ -449,7 +449,7 @@ def build_snapshot(repo: Path, run_dir: Path, excludes: list[str] | None = None,
     refused = {e["path"]: e["reason"] for e in events if e.get("event") == "refused"}
     original = {e["path"]: e["sha256"] for e in events if e.get("event") == "ok"}
     try:
-        redaction = redact_payload.redact_tree(input_dir)
+        redaction = redact_payload.redact_tree(input_dir, repo_root=repo)
     except redact_payload.RedactError as exc:
         raise SnapshotError(f"redaction refused: {exc}") from exc
     manifest = {"files": _hash_tree(input_dir), "refused": dict(sorted(refused.items()))}

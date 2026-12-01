@@ -218,7 +218,7 @@ import threading
 import time
 from pathlib import Path
 
-WRAPPER_VERSION = "2.7.2"
+WRAPPER_VERSION = "2.7.3"
 
 # gpt-5.6-terra was superseded by gpt-6-sol (released 2026-09-22); gpt-6-sol was
 # in turn superseded by gpt-6.1-sol (2026-10-10/11, measured on codex-cli 0.162.1:
@@ -227,7 +227,7 @@ WRAPPER_VERSION = "2.7.2"
 # config (claudex_roles.py --spec) decides what a skill passes; this default only
 # covers a bare call.
 DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_EFFORT = "medium"
+DEFAULT_EFFORT = "high"  # 2.7.3 (2026-11-14): standard for every Codex run, was "medium"
 EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "max")
 
 # The codex-cli version every guarantee in this file was last measured against.

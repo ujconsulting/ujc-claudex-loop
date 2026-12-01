@@ -31,9 +31,10 @@ WINDOWS = os.name == "nt"
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
-def fake_gitleaks(directory, work_dir=None):
+def fake_gitleaks(directory, work_dir=None, *, repo_root):
     """Deterministic stand-in: these tests must not depend on an installed gitleaks
     (inspection round 1, finding 21). Real-scanner behaviour: tests/test_redact_payload.py."""
+    assert repo_root is not None  # T29a D.12: the target repo is handed on
     import re
     out = []
     for p in Path(directory).rglob("*"):

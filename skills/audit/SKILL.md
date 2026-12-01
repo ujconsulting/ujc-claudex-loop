@@ -1,6 +1,6 @@
 ---
 name: audit
-description: "First-pass review of a codebase nobody ever reviewed — no diff, no plan, no baseline. Slices the repo into reviewable pieces, runs the deterministic tooling first, then has a fresh read-only session judge each slice on quality, security, docs, tests and conformance to the repo's own documented rules. Produces a prioritised baseline file so every later review only has to look at the delta instead of re-raising the same debt. Use when the user says \"/audit\", \"initial code review\", \"nobody ever reviewed this\", \"audit this repo\", \"wie steht es um die Codequalitaet\", \"Sicherheitsluecken finden\", or when onboarding an inherited codebase. NOT for reviewing a change — that is code-review, which is anchored to a diff and a plan. Every component reachable from outside the machine — ports, proxy hosts, tunnels, webhooks, public DNS — additionally gets its own exposure session on the `exposure-review` role (stronger model, bounded effort, default gpt-6.1-sol/medium, its own role entry) with a per-component verdict `EXPOSURE: SAFE/UNSAFE` recorded in the baseline. NOT a penetration test and NOT a substitute for a real security process on high-stakes code."
+description: "First-pass review of a codebase nobody ever reviewed — no diff, no plan, no baseline. Slices the repo into reviewable pieces, runs the deterministic tooling first, then has a fresh read-only session judge each slice on quality, security, docs, tests and conformance to the repo's own documented rules. Produces a prioritised baseline file so every later review only has to look at the delta instead of re-raising the same debt. Use when the user says \"/audit\", \"initial code review\", \"nobody ever reviewed this\", \"audit this repo\", \"wie steht es um die Codequalitaet\", \"Sicherheitsluecken finden\", or when onboarding an inherited codebase. NOT for reviewing a change — that is code-review, which is anchored to a diff and a plan. Every component reachable from outside the machine — ports, proxy hosts, tunnels, webhooks, public DNS — additionally gets its own exposure session on the `exposure-review` role (stronger model, bounded effort, default gpt-6.1-sol/high, its own role entry) with a per-component verdict `EXPOSURE: SAFE/UNSAFE` recorded in the baseline. NOT a penetration test and NOT a substitute for a real security process on high-stakes code."
 ---
 
 # Audit — the first pass over code nobody reviewed
@@ -167,14 +167,34 @@ cheaper, and put the *results* into the reviewer's prompt:
 
   | Tool | Run it when | Command |
   |---|---|---|
-  | **gitleaks** | always — history included | `gitleaks dir . --no-banner --redact -f json -r <SCRATCH>/gitleaks.json` · add `gitleaks git .` for the history |
+  | **gitleaks** | always — working tree | `attack_classes.py scan-verdict` (block below) — never `gitleaks` directly · history scan: not run on the host (T33); say so in the report |
   | **grype** | a dependency manifest or an image exists | `grype dir:. -o table` (`-o json` to file; `--fail-on high` if you want a gate) |
   | **hadolint** | a `Dockerfile` exists | `hadolint <Dockerfile>` |
   | **actionlint** | `.github/workflows/` exists | `actionlint` (it discovers the workflows itself) |
 
-  ⛔ **`--redact` on gitleaks is not optional.** Its findings go into the reviewer's
-  prompt, and the reviewer is a remote model. Without redaction an audit *transmits*
-  every secret it discovers — turning a scan into the leak it was looking for.
+  The secret scan goes through the plugin's evaluator. It starts gitleaks itself with the
+  plugin's rules (`-c config/gitleaks.toml -i config/gitleaksignore.empty
+  --ignore-gitleaks-allow`: a repository `.gitleaks.toml`, `.gitleaksignore` or
+  `gitleaks:allow` comment hides nothing), `--redact`, `--exit-code 99` and the report on
+  stdout, takes the binary only from PATH entries outside the repo and the working
+  directory, and judges exit code and report of the same process:
+
+  ```bash
+  python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" scan-verdict --repo "$TARGET" --dir "$TARGET"
+  ```
+
+  `SCAN: clean` (exit 0) is the only clean result; `SCAN: findings <n>` (exit 1) names rule
+  and `file:line`, never a value; `SCAN: no-evidence <reason>` (exit 2) is no scan — the
+  coverage note says so. ⛔ **The history is not scanned on the host.** gitleaks' history mode runs
+  the repository's `textconv` drivers and signature checkers (measured 2026-11-26); a safe
+  history scan belongs in the sandbox runner (T33). Write "history scan: not run on the
+  host (T33)" into the report instead of a result.
+
+  ⛔ **The scanner puts no secret value into a prompt.** Its findings go into the reviewer's
+  prompt, and the reviewer is a remote model; the evaluator redacts and prints rule and
+  place only. That covers the scanner's output, not the inlined material itself: a secret
+  the scan reports stays in the files you inline unless you leave that file out or cut the
+  line, and a `no-evidence` scan proves nothing about them.
 
 - Language layers on top, when they exist, each by the classification below: `ruff`
   and `interrogate` (static, host), eslint and golangci-lint (they load project
@@ -310,44 +330,144 @@ what lets a stronger model run at medium effort inside the ceiling.
 > 2. **Authentication on every route** — no dashboard, API, health, metrics, debug or
 >    admin endpoint without login or token. Default credentials. Signup open when it
 >    should be an allowlist. Unauthenticated-by-design must be stated as such, per route.
+>    (see AC3, AC7)
 > 3. **Authorisation per object** — can one user reach another's records by id (IDOR)?
->    Admin-only actions gated on the server, not in the UI?
+>    Admin-only actions gated on the server, not in the UI? (see AC2)
 > 4. **Identity shortcuts** — trusted headers (`X-Forwarded-User`, `X-*-User`), IP
 >    allowlists, "internal" flags: can they be forged from outside, and are they
 >    disableable at all?
 > 5. **Secrets** — in env readable by tasks or agents, in logs, error pages, responses,
->    URLs, client bundles. Every secret that leaves the process boundary.
+>    URLs, client bundles. Every secret that leaves the process boundary. (see AC4, AC9)
 > 6. **Input at the trust boundary** — injection (SQL, shell, template), path traversal,
 >    SSRF (URL fetchers, webhooks), unsafe deserialisation, uploads (type, size, path),
->    missing size limits.
+>    missing size limits. (see AC1, AC10)
 > 7. **Webhooks and callbacks** — signature verified with a constant-time compare, secret
 >    required (fail-closed when unset), replay considered, sender allowlisted.
 > 8. **Transport and browser** — TLS, CORS origins, CSRF, cookie flags (Secure, HttpOnly,
 >    SameSite), security headers, WebSocket origin checks.
 > 9. **Abuse** — rate limiting on login and expensive routes, brute-force lockout,
->    resource exhaustion.
+>    resource exhaustion. (see AC8)
 > 10. **Execution** — anything that runs code or commands from a request (agents, task
 >     runners, eval, YOLO modes): the container boundary and its mounts ARE the sandbox;
 >     what is mounted, and writable?
 > 11. **Dependencies and images** — the inlined grype/hadolint output for exposed
 >     images and manifests; anything running as root that need not.
 > 12. **Leakage** — stack traces, version banners, directory listings, verbose errors.
+>
+> <!-- claudex-attack-classes:begin -->
+> **Attack classes.** After the checklist, answer each of these ten classes for the inlined material. A class with nothing in scope is `n/a` with the reason taken from the material; silence is not an answer.
+> - AC1 Stored XSS: for every field a user can store (names, comments, filenames, LLM output), trace it to every place it is rendered; flag any output that bypasses autoescaping (safe/Markup/mark_safe/innerHTML/dangerouslySetInnerHTML/v-html) or lacks wp_kses/esc_* in WordPress.
+> - AC2 IDOR/BOLA: for every endpoint taking an object identifier, verify that the query or a guard binds the object to the authenticated principal (or tenant); an authentication-only dependency is a finding.
+> - AC3 Forced browsing and path normalisation: list every admin/internal route and verify authentication is enforced in the application itself for every path variant (trailing slash, double slash, encoded dot/slash, semicolon parameters, case) as seen through the production reverse-proxy config, not only in the proxy rules.
+> - AC4 Secrets in the browser bundle: identify every value reachable from client code (public-prefixed env vars, inlined config, sourcemaps); flag any secret-class credential (service_role/secret key, private API key, LLM key, DB URL) and any build step that copies server env into the bundle.
+> - AC5 Row-level security: for every table reachable by a client-facing role, confirm RLS is enabled, the application role has no BYPASSRLS, FORCE ROW LEVEL SECURITY is set where the application connects as the table owner, a policy exists per command (USING for SELECT/UPDATE/DELETE, WITH CHECK for INSERT/UPDATE), and no view or security-definer function exposes rows past the policy.
+> - AC6 Prompt injection in product AI: for every place where untrusted text (user input, retrieved documents, web pages, tool outputs) reaches a model, verify that tool execution, permissions, tenant filtering and approval are enforced in code outside the model, and that model output is treated as untrusted at every sink.
+> - AC7 Mass assignment: check that every create/update endpoint binds input to an explicit allowlisted schema, and that role, permission, tenant, status and price fields can only be set by server-side code or an authorized admin path, never from the request body.
+> - AC8 Brute force on login and one-time codes: for every login, OTP, activation and recovery-code endpoint, verify a server-side attempt limit per account and per code (not only per IP), single-use short-lived codes generated by a CSPRNG with sufficient entropy, and that the limit still blocks the correct code after the threshold.
+> - AC9 Secrets in Git and history: verify that no credential, key or token appears in the working tree (the inlined scanner result is the evidence), that pre-commit and push-time scanning are configured, and that any found secret is documented as revoked and rotated. The working tree counts as scanned only when the inlined scanner result is `SCAN: clean` or `SCAN: findings`; with `SCAN: no-evidence` nothing was scanned, and the AC9 evidence says so; history not scanned by this gate — report AC9 as `checked` only for a scanned working tree and say that history is out of scope.
+> - AC10 Malicious uploads: for every upload endpoint, verify an authenticated caller, extension allowlist plus content (magic byte) validation, random server-side file names, size/decompression limits, storage outside the web root, and download with Content-Disposition: attachment and nosniff (SVG never inline on the app origin).
+>
+> **Closing block.** Head every finding with a line that starts with `F<n> [CRITICAL|HIGH|MEDIUM|LOW]` (for example `F1 [HIGH] ...`), one id per finding, never reused. End the reply with these lines, nothing after them and no blank line between them: `AC1: <status> — <evidence>` and so on, one line per class from AC1 to AC10 in this order, where `<status>` is `finding F<n>` (several: `finding F<n>, F<m>`), `checked` or `n/a`, and `<evidence>` (at least 12 characters) names what you examined or why the class does not apply; then `Checked: <items>, n/a: <items>` for the twelve checklist items; then exactly `EXPOSURE: SAFE` or `EXPOSURE: UNSAFE` as the last line, the only line of the reply that starts with `EXPOSURE:`. Any CRITICAL or HIGH finding means `EXPOSURE: UNSAFE`.
+> <!-- claudex-attack-classes:end -->
+>
 > Any route reachable from outside without authentication that is not explicitly
-> public-by-design is CRITICAL. End with a line `Checked: <items>, n/a: <items>` and
-> then exactly `EXPOSURE: SAFE` or `EXPOSURE: UNSAFE`.
+> public-by-design is CRITICAL.
 
 ```bash
+ATTEMPT=1   # 2 only for the one format rerun below
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
-  --prompt-file "$SCRATCH/exposure-<component>.txt" --out-file "$SCRATCH/exposure-<component>-verdict.txt" \
-  --err-file "$SCRATCH/exposure-<component>-stderr.txt"
+  --prompt-file "$SCRATCH/exposure-<component>.txt" --out-file "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" \
+  --err-file "$SCRATCH/exposure-<component>-a$ATTEMPT-stderr.txt"
 ```
 
 `EXPOSURE_MODEL`/`EXPOSURE_EFFORT` come from `claudex_roles.py --spec exposure-review`.
+Take `EXPOSURE_THREAD_ID` from the `THREAD_ID=` line the wrapper prints for attempt 1; the
+rerun below resumes exactly that session. The audit's exposure pass has **no** fallback
+reviewer: when Codex cannot run it, the component stands as `EXPOSURE: INCOMPLETE`.
 Log each as `## Exposure — <component> — <model>/<effort>` + report verbatim. Wrapper exit 3
 (blind) or exit 4 (the read-only sandbox was not applied — `#   applied:` line; check
-`git status`) is no exposure verdict: log it as INVALID and rerun or report it.
-`EXPOSURE: SAFE` with zero findings and an empty `Checked:` line is invalid. A
-CRITICAL here — an unauthenticated reachable route, a forgeable identity header, a
+`git status`) is no exposure verdict: log it as INVALID and rerun or report it; so are
+exit 1, 124 and an empty answer file.
+
+**The verdict comes from the coverage check.** After a wrapper exit 0, check exactly this
+attempt's answer file (form, not truth: every attack class answered, no contradiction with
+the verdict):
+
+```bash
+# A new shell: nothing from the wrapper call survives. Hand every value over by hand.
+: "${SCRATCH:?set SCRATCH to the scratch folder the wrapper call wrote into}"
+: "${ATTEMPT:?set ATTEMPT to the attempt number of the wrapper call this check judges}"
+: "${WRAPPER_EXIT:?set WRAPPER_EXIT to the exit code that wrapper call returned}"
+if [ "$WRAPPER_EXIT" != 0 ]; then
+  echo "wrapper exit $WRAPPER_EXIT: no exposure verdict, log INVALID" >&2; exit 2
+fi
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" check --mode exposure --attempt "$ATTEMPT" \
+  --answer "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" > "$SCRATCH/exposure-<component>-a$ATTEMPT-check.txt"
+DECISION_EXIT=$?
+DECISION_SOURCE=check
+DECISION_OUT="$SCRATCH/exposure-<component>-a$ATTEMPT-check.txt"
+```
+
+Run the check and the `claudex-coverage-decision` block below in **one** Bash call (shell
+variables do not survive between calls). That call is a new shell, separate from the
+wrapper call: start it with `ATTEMPT=<n>` (the attempt the wrapper block just ran) and
+`WRAPPER_EXIT=<code>` (the exit code that wrapper call returned), together with
+`SCRATCH=<path>`; the check refuses without any of the three, and on a wrapper exit other than 0 it stops before the
+checker runs. `DECISION` is the only thing the skill acts on:
+exactly one `DECISION:` line whose value fits the real exit code (`check`: `accept` only
+on 0 and with exactly one `COVERAGE: COMPLETE` line, `revise`/`rerun`/`unsafe` on 0 or 1; `adapter`: `accept` only on 0, the others on 0
+or 5). Anything else -- exit 2/3, a crash, empty output, no or several `DECISION:` lines,
+a value that does not fit the exit -- is `no-review`.
+
+<!-- claudex-coverage-decision:begin -->
+```bash
+# The one place a skill turns checker or adapter output into a decision (plan T29a, B.6).
+# Inputs: DECISION_SOURCE (check|adapter), DECISION_EXIT (its real exit code) and
+# DECISION_OUT (the file holding its stdout). Output: DECISION=<value>. Taken over only
+# when there is exactly one DECISION: line and the exit code fits it; else no-review.
+DECISION=no-review
+if [ -s "$DECISION_OUT" ]; then
+  # One snapshot of the file; every line that starts with DECISION: counts, a malformed
+  # one included, so a valid line next to a broken one is ambiguous and stays no-review.
+  # Only a CR that ends a line goes (CRLF output); a CR inside a token stays and breaks it.
+  OUT_TEXT=$(awk '{ sub(/\r$/, ""); print }' < "$DECISION_OUT")
+  LINES=$(printf '%s\n' "$OUT_TEXT" | grep -c '^DECISION:')
+  D=$(printf '%s\n' "$OUT_TEXT" | sed -n 's/^DECISION: \([a-z-]*\)$/\1/p')
+  # A checker accept also needs exactly one COVERAGE: line, and that one COMPLETE.
+  COMPLETE=no
+  if [ "$(printf '%s\n' "$OUT_TEXT" | grep -c '^COVERAGE:')" = 1 ] &&
+     printf '%s\n' "$OUT_TEXT" | grep -qx 'COVERAGE: COMPLETE'; then
+    COMPLETE=yes
+  fi
+  if [ "$LINES" = 1 ]; then
+    case "$DECISION_SOURCE:$D:$DECISION_EXIT:$COMPLETE" in
+      check:accept:0:yes | adapter:accept:0:*) DECISION=accept ;;
+      check:revise:[01]:* | check:rerun:[01]:* | check:unsafe:[01]:*) DECISION=$D ;;
+      adapter:revise:[05]:* | adapter:rerun:[05]:* | adapter:unsafe:[05]:*) DECISION=$D ;;
+    esac
+  fi
+fi
+echo "DECISION=$DECISION"
+```
+<!-- claudex-coverage-decision:end -->
+
+By `DECISION`: `accept` → `EXPOSURE: SAFE` for the component; `unsafe` → `EXPOSURE: UNSAFE`
+(an `UNSAFE` anywhere in the answer or a CRITICAL/HIGH head; never replaced by a rerun);
+`rerun` → **one** rerun that resumes the session and asks for the **complete** report again,
+judged alone with `--attempt 2` (its check is a new call started with `ATTEMPT=2` and the
+`WRAPPER_EXIT` of this rerun):
+
+```bash
+ATTEMPT=2
+# An empty id makes the wrapper open a FRESH session instead of resuming this one.
+: "${EXPOSURE_THREAD_ID:?set EXPOSURE_THREAD_ID to the THREAD_ID attempt 1 printed}"
+python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$EXPOSURE_THREAD_ID" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
+  --prompt-file "$SCRATCH/exposure-<component>-rerun.txt" --out-file "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" \
+  --err-file "$SCRATCH/exposure-<component>-a$ATTEMPT-stderr.txt"
+```
+
+`no-review` → the component stands as `EXPOSURE: INCOMPLETE` in the baseline (not reviewed,
+never `SAFE`). A CRITICAL here — an unauthenticated reachable route, a forgeable identity header, a
 secret in a response — goes to the user **immediately**, before the rest of the audit
 continues; that is the one exception to "the audit does not fix anything".
 
@@ -525,8 +645,8 @@ Write `BASELINE_FILE`:
 2. **Full findings** by slice and severity, with the triage decision on each.
 3. **Accepted risks** with reasons and revisit conditions.
 4. **Exposed surface** — the Step-1 table with one `EXPOSURE:` verdict per component
-   and its open findings. A component listed without a verdict is marked **not
-   reviewed**, never omitted. This section is what a later `code-review` reads to
+   (`SAFE`, `UNSAFE` or `INCOMPLETE`) and its open findings. A component listed without a
+   verdict, or `INCOMPLETE`, is marked **not reviewed**, never omitted. This section is what a later `code-review` reads to
    decide whether a change touches something that faces the network.
 5. **Coverage** — slices audited, slices excluded, dimensions run, tools that ran and
    tools that were missing.

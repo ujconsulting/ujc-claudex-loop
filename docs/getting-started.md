@@ -367,7 +367,19 @@ statement of what exactly goes wrong if it stays that way.
 So:
 
 - An answer counts only if its last line is a valid verdict. An empty answer is a failure, not a
-  silent "all good".
+  silent "all good". In the attack-class modes (`--attack-classes plan|exposure`) a valid last
+  line is not enough: the closing block `AC1`-`AC10` (plus `Checked:` for exposure) and the
+  shared coverage check (`COMPLETE`/`INCOMPLETE`) decide. The contract differs by entry point:
+  - **Native check**, plan round `attack_classes.py check --mode plan --answer <file> --plan
+    <sent copy>`, exposure `attack_classes.py check --mode exposure --answer <file> --attempt
+    1|2`: prints three lines, `COVERAGE:`, `RESULT:` and `DECISION:`, then one `REASON:` line per defect.
+    Exit 0 = complete, 1 = incomplete, 2 = usage or input error (read or format error).
+  - **Fallback adapter** (`fallback_review.py --attack-classes plan|exposure`): stdout carries
+    exactly one `DECISION:` line. Exit 0 = complete, 5 = answer received but incomplete (no
+    switch to the next provider), 2 = no review (profile, preflight, transport, usage error,
+    refused input). Exit 3 (invalid review) belongs to the legacy modes only.
+
+  The "at least three findings" minimum applies only to the legacy modes (DoD, docs).
 - If the reviewer could not read a single file, the wrapper reports exit 3: the round is invalid,
   whatever the answer says. That is not a theoretical case: on Windows, Codex refused every read
   command for months and still wrote fluent reviews, from the prompt alone.

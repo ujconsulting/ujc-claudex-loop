@@ -20,15 +20,33 @@ Two rules hold regardless of which exit is taken (from the discussion in #7):
 
 ## Detecting exhaustion (why stderr must go to a file)
 
-Redirect Codex stderr to a file instead of `/dev/null`. A quota or auth
-failure can present as *exit 0, a valid `thread_id`, and an empty verdict
-file* — the actual error (429, "usage limit", 401) appears **only on stderr**.
-With `2>/dev/null` exhaustion is indistinguishable from a model that said
-nothing.
+Codex stderr goes to a file, never to `/dev/null`. A quota or auth failure can
+present as *exit 0, a valid `thread_id`, and an empty verdict file* — the actual
+error (429, "usage limit", 401) appears **only on stderr**. Every Codex call goes
+through the read-only wrapper (rule 1 in `CLAUDE.md`), which takes the stderr file
+as an argument; its answer then goes through the coverage check:
 
 ```bash
-codex exec -s read-only --json -o "$SCRATCH_DIR/codex-verdict-r$ROUND.txt" "$PROMPT" \
-  < /dev/null 2>"$SCRATCH_DIR/codex-stderr-r$ROUND.txt" | grep '"type":"thread.started"'
+# PLAN_RUN_DIR is the folder the plan-review mktemp block printed; ROUND is set only in
+# the skill's copy block, never invented here.
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+python tools/codex_ro.py --expect-workdir "$TARGET" --model "$MODEL" --effort "$EFFORT" \
+  --prompt-file "$PLAN_RUN_DIR/review-prompt-r$ROUND.txt" \
+  --out-file "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" \
+  --err-file "$PLAN_RUN_DIR/codex-stderr-r$ROUND.txt"
+WRAPPER_EXIT=$?
+# Only a wrapper exit 0 is an answer to check; 3 (blind) and 4 (sandbox not applied)
+# are no review whatever the file says, 1/124 and an empty file are failures.
+if [ "$WRAPPER_EXIT" = 0 ]; then
+  python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" check --mode plan \
+    --answer "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
+    > "$PLAN_RUN_DIR/check-r$ROUND.txt"
+  CHECK_EXIT=$?
+else
+  CHECK_EXIT=$WRAPPER_EXIT   # 3 / 4 stay visible: no review took place
+fi
+exit "$CHECK_EXIT"
 ```
 
 Terminal-failure signals, any one of which triggers the protocol:
@@ -55,7 +73,7 @@ it is gone).
 
 ## The three exits (user chooses — present all three with the reset time)
 
-1. **Wait.** The reset time is known. Afterwards `codex exec resume $THREAD_ID …`
+1. **Wait.** The reset time is known. Afterwards the wrapper's `--resume "$THREAD_ID"`
    continues with full session memory. If the thread is gone, start a fresh
    session and inline the review log so far into the prompt.
 2. **Switch to a configured fallback reviewer.** See below. Rounds continue
@@ -75,13 +93,36 @@ OpenAI-compatibility endpoints). Reviewers are named profiles in the
 environment or a git-ignored `.env` (see [.env.example](./.env.example)):
 
 ```bash
-python scripts/fallback_review.py --list                    # what is configured
-python scripts/fallback_review.py --check                   # preflight all of it
-python scripts/fallback_review.py --plan PLAN.md --out "$SCRATCH_DIR/fallback-verdict-r$ROUND.txt"
-python scripts/fallback_review.py --plan PLAN.md --log PLAN-REVIEW-LOG.md \
-    --round 3 --out "$SCRATCH_DIR/fallback-verdict-r$ROUND.txt"                        # later rounds
-python scripts/fallback_review.py --chain --plan PLAN.md --out "$SCRATCH_DIR/fallback-verdict-r$ROUND.txt"
+ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"   # plan and exposure rounds: always this file
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
+[ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+python -I -B "$ADAPTER" --list                    # what is configured
+python -I -B "$ADAPTER" --check                   # preflight all of it
+CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
+    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
+    --log PLAN-REVIEW-LOG.md --round "$ROUND" --append-log PLAN-REVIEW-LOG.md \
+    --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt"
+CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --chain --attack-classes plan \
+    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
+    --log PLAN-REVIEW-LOG.md --round "$ROUND" --append-log PLAN-REVIEW-LOG.md \
+    --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt"
 ```
+
+**Plan and exposure rounds run only the plugin adapter** (`${CLAUDE_PLUGIN_ROOT}/scripts/
+fallback_review.py`, `python -I -B`), never a copy in the repo under review: a
+`tools/fallback_review.py` there may be part of the reviewed code, and even a `--list`
+would start it on the host. Before the call, `attack_classes.py adapter-check --repo
+"$TARGET"` looks at the two former paths (`tools/` and `scripts/fallback_review.py`)
+without running them; a copy that is neither the plugin's current adapter nor a released
+one (`config/fallback_adapter_releases.txt`, CRLF counted as LF) blocks the fallback until
+the user confirms the switch with `fallback_adapter_switch_ok: <repo realpath>` in
+`~/.claude/claudex.yaml`. The value must be fully qualified (on Windows with drive or UNC
+share; `\bin` is refused) and is compared as written with the path that `adapter-check`
+prints in its `REASON: confirm with ...` line: it is not resolved, so a junction or symlink
+alias confirms nothing. On a network drive that path can be the UNC form. The DoD and docs
+modes are unchanged.
 
 With no profiles configured the script refuses with a clear message — the
 loop then only has *wait* and *skip*, exactly today's behavior. Backward
@@ -117,10 +158,12 @@ Properties, deliberately different from the Codex path:
   `--log`, which replaces the resumed-session memory Codex had.
 - **Anti-rubber-stamping.** #7's second finding: a local model returned a bare
   `VERDICT: APPROVED` — 17 bytes, zero findings — on a plan another reviewer
-  found 42 problems in, and it passed every naive check. Here a reply without
-  a valid verdict line, or a round-1 APPROVED with fewer than
-  `--min-findings` (default 3) numbered findings, exits 3 = **invalid
-  review**, never recorded as a round.
+  found 42 problems in, and it passed every naive check. In the **legacy modes**
+  (DoD, docs, a plan prompt without the attack-class questions) a reply without a
+  valid verdict line, or a round-1 APPROVED with fewer than `--min-findings`
+  (default 3) numbered findings, exits 3 = **invalid review**, never recorded as a
+  round. In the **attack-class modes** (`--attack-classes plan|exposure`) the
+  complete closing block replaces the minimum count (see below).
 - **Plan-hash binding.** The SHA256 of the plan is stamped into the verdict
   header and printed with the verdict. An approval is valid for exactly that
   plan state; any later edit self-demotes it — re-review instead of keeping
@@ -150,6 +193,53 @@ reparse point, an existing output with more than one hard link, an output whose 
 read. The round is appended through a handle that is validated after opening (regular file, one
 link, no reparse point), and the append lands only in the file that was checked (identity compared via lstat/fstat). A link or reparse point visible before opening, a file with a different identity, or a non-regular log (e.g. a FIFO) means exit 2 and no append; the existing log is opened non-blocking on POSIX so a swapped-in FIFO cannot hang the run. The holder text of a foreign lock is shown on POSIX only (at most 200 bytes,
 regular single-link file, no link followed), never on Windows.
+
+## The answer contract of the attack-class modes (plan T29a)
+
+`--attack-classes plan` uses the built-in plan prompt with the attack-class questions;
+`--attack-classes exposure` takes the exposure prompt as `--system-file`. Either way the
+reply ends in a closing block, contiguous lines and nothing after them:
+
+```text
+F1 [HIGH] <finding head>              (anywhere above; one id per finding)
+AC1: <status> — <evidence>            (AC1 .. AC10 in this order; status: finding F<n>,
+...                                    checked, n/a, and in plan mode gap)
+AC10: <status> — <evidence>
+Checked: <items>, n/a: <items>        (exposure only)
+EXPOSURE: SAFE|UNSAFE   or   VERDICT: APPROVED|REVISE
+```
+
+A plan whose table marks every class `no` may be answered with the single line
+`AC1-AC10: n/a — <reason>`. The adapter checks the reply with the same checker and
+decision table as `attack_classes.py check`:
+
+- **Complete** → exit 0, `DECISION: accept` or `revise` (exposure: `accept`, or
+  `unsafe` when the reply heads a CRITICAL/HIGH finding or says `UNSAFE`).
+- **Incomplete** — a class missing, doubled or out of order, a status not allowed, evidence
+  under 12 characters, more than one verdict line, `SAFE` with a CRITICAL/HIGH head,
+  `APPROVED` with a `gap` or any finding head, a plan table that is missing or malformed, a
+  `yes` row without its `[AC<n>]` test in `## Verification` → **exit 5**, logged as an
+  INVALID ATTEMPT, the answer file kept. There is **no switch to the next provider**: the
+  reply arrived, it is the format that failed. `DECISION:` then says `revise` (plan),
+  `rerun` (exposure, first attempt), `no-review` (exposure, `--attempt 2`) or `unsafe`.
+- Exit 2 (profile, preflight, transport, a malformed response envelope) and exit 3 keep their
+  meaning: no review. A usage error in these modes (unknown option, `--attempt` other than 1
+  or 2) also ends in `DECISION: no-review` and exit 2, before any provider is contacted.
+- The verdict and the finding heads are also checked on the raw reply, `<think>` spans and a
+  separate reasoning field included: a second verdict line, a finding head that only appears
+  there, or an UNSAFE signal there against a visible `SAFE` makes the block incomplete
+  (exit 5; exposure then logs `RESULT: UNSAFE`).
+- Plan and sent copies are read only below an allowed root, and no link below that root is
+  followed (a `.claudex-tmp` that is itself a link is refused).
+
+In these modes stdout carries **exactly one line**, `DECISION: <value>`, written last;
+every diagnostic — provider errors with their HTTP bodies included — goes to stderr. The
+log entry of the attempt carries the report **and** `effective decision: <value>`, written
+together under the log lock; the skill appends nothing. The decision is metadata written
+before the report, and the report follows quoted line by line (`> `), so no line of it can
+pose as the decision or as a new round heading. The skills turn that line into
+their decision with one shared block (`claudex-coverage-decision`): `accept` only on exit
+0, `revise`/`rerun`/`unsafe` on exit 0 or 5, everything else `no-review`.
 
 ## Other gates reuse the same machinery
 

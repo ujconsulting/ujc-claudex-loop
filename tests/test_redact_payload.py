@@ -15,6 +15,7 @@ installed. Written before scripts/redact_payload.py and seen failing first.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -137,7 +138,7 @@ def test_real_gitleaks_ignores_inline_allow_and_repo_ignore(tmp_path):
     (tmp_path / "a.py").write_text(f'y = "{TOKEN}"  # gitleaks:allow\n', encoding="utf-8")
     (tmp_path / ".gitleaksignore").write_text("a.py:github-pat:1\n", encoding="utf-8")
     (tmp_path / ".gitleaks.toml").write_text("[allowlist]\npaths = ['''.*''']\n", encoding="utf-8")
-    res = rp.redact_tree(tmp_path)
+    res = rp.redact_tree(tmp_path, repo_root=tmp_path)
     assert TOKEN not in (tmp_path / "a.py").read_text(encoding="utf-8")
     assert res.redacted_lines["a.py"] == [1]
 
@@ -145,7 +146,7 @@ def test_real_gitleaks_ignores_inline_allow_and_repo_ignore(tmp_path):
 @pytest.mark.skipif(not HAVE_GITLEAKS, reason="gitleaks not installed")
 def test_real_gitleaks_clean_tree_passes(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
-    res = rp.redact_tree(tmp_path)
+    res = rp.redact_tree(tmp_path, repo_root=tmp_path)
     assert res.redacted_lines == {}
     assert json.loads(json.dumps(res.redacted_lines)) == {}
 
@@ -188,11 +189,11 @@ def test_gitleaks_scan_itself_fails_closed(tmp_path, monkeypatch, report_text, c
     """Inspection round 2, finding 28: the fail-closed paths were tested only on
     _checked_report, never through gitleaks_scan, so the wiring could break unseen."""
     (tmp_path / "in").mkdir()
-    monkeypatch.setattr(rp.shutil, "which", lambda name: "gitleaks")
+    monkeypatch.setattr(rp, "trusted_which", lambda name, **kw: "gitleaks")
     seen = []
     monkeypatch.setattr(rp.subprocess, "run", _fake_run(report_text, code, seen))
     with pytest.raises(rp.RedactError):
-        rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path)
+        rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path, repo_root=tmp_path)
     argv = seen[0]
     assert "--ignore-gitleaks-allow" in argv and str(rp.GITLEAKS_CONFIG) in argv
     # gate recheck A1-1: the report goes to stdout and never touches the filesystem
@@ -202,12 +203,12 @@ def test_gitleaks_scan_itself_fails_closed(tmp_path, monkeypatch, report_text, c
 
 def test_gitleaks_scan_clean_and_missing_binary(tmp_path, monkeypatch):
     (tmp_path / "in").mkdir()
-    monkeypatch.setattr(rp.shutil, "which", lambda name: "gitleaks")
+    monkeypatch.setattr(rp, "trusted_which", lambda name, **kw: "gitleaks")
     monkeypatch.setattr(rp.subprocess, "run", _fake_run("[]", 0, []))
-    assert rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path) == []
-    monkeypatch.setattr(rp.shutil, "which", lambda name: None)
+    assert rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path, repo_root=tmp_path) == []
+    monkeypatch.setattr(rp, "trusted_which", lambda name, **kw: None)
     with pytest.raises(rp.RedactError, match="not found"):
-        rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path)
+        rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path, repo_root=tmp_path)
 
 
 def test_a_second_pass_returning_none_is_not_clean(tmp_path):
@@ -260,13 +261,13 @@ def test_a_linked_root_is_refused(tmp_path):
 def test_gitleaks_scan_timeout_and_launch_failure_fail_closed(tmp_path, monkeypatch, exc):
     import subprocess as sp
     (tmp_path / "in").mkdir()
-    monkeypatch.setattr(rp.shutil, "which", lambda name: "gitleaks")
+    monkeypatch.setattr(rp, "trusted_which", lambda name, **kw: "gitleaks")
 
     def run(argv, **kw):
         raise sp.TimeoutExpired(argv, 1) if exc == "timeout" else OSError("exec format error")
     monkeypatch.setattr(rp.subprocess, "run", run)
     with pytest.raises(rp.RedactError, match="did not run"):
-        rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path)
+        rp.gitleaks_scan(tmp_path / "in", work_dir=tmp_path, repo_root=tmp_path)
     assert [p.name for p in tmp_path.iterdir()] == ["in"]  # nothing written
 
 
@@ -275,6 +276,29 @@ def test_split_lines_counts_only_cr_and_lf():
     assert rp.split_lines("a\vb\nc\r\nd\re f\n") == ["a\vb", "c", "d", "e f"]
     assert rp.split_lines("") == []
     assert rp.split_lines("x") == ["x"]
+
+
+def test_fully_qualified_paths_only():
+    """Inspection round 2, R2-16: the one predicate of trusted_which and the adapter switch.
+    ntpath.isabs() accepts the drive-less `\\bin` up to Python 3.12."""
+    for value in ("\\bin", "/bin", "C:bin", "bin", ".", ""):
+        assert not rp.fully_qualified(value, _nt=True), value
+    for value in ("C:\\bin", "c:/bin", "\\\\srv\\share\\bin"):
+        assert rp.fully_qualified(value, _nt=True), value
+    assert rp.fully_qualified("/usr/bin", _nt=False)
+    for value in ("usr/bin", "C:\\bin", "", "."):
+        assert not rp.fully_qualified(value, _nt=False), value
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive-less rooted paths exist on Windows only")
+def test_trusted_which_skips_a_drive_less_path_entry(tmp_path, monkeypatch):
+    good = tmp_path / "good" / "gitleaks.exe"
+    good.parent.mkdir()
+    good.write_bytes(b"MZ" + b"\0" * 64)
+    monkeypatch.chdir(tmp_path.anchor)  # the same drive, so the old rule really found it
+    kw = dict(repo_root=tmp_path / "repo", _windows=True, _cwd=str(tmp_path / "elsewhere"))
+    assert rp.trusted_which("gitleaks", _path=os.path.splitdrive(str(good.parent))[1], **kw) is None
+    assert rp.trusted_which("gitleaks", _path=str(good.parent), **kw) == os.path.realpath(good)
 
 
 def test_a_forged_placeholder_prefix_is_not_redacted_text(tmp_path):

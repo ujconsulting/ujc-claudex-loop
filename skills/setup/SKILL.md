@@ -35,7 +35,7 @@ Die drei Korrekturen, die am meisten kosten, wenn man sie nicht kennt:
 
 | Plugin-README sagt | Verifiziert gilt |
 | --- | --- |
-| „Don't pin a model" | **Doch pinnen — aber nicht hier, sondern in der Rollen-Config:** `python "${CLAUDE_PLUGIN_ROOT}/scripts/claudex_roles.py" --spec <rolle>` liefert seit 30.09.2026 für jede Codex-Rolle `gpt-6.1-sol`/`medium` (seit 11.10.2026 Nachfolger von `gpt-6-sol`; mit `gpt-6-sol` war eine echte Plan-Runde ≈ 4:48 min). Der Pin läuft unter ChatGPT-Auth einwandfrei; die Warnung zielt auf die alten `*-codex`-Slugs. Braucht codex-cli ≥ 0.162.1. |
+| „Don't pin a model" | **Doch pinnen — aber nicht hier, sondern in der Rollen-Config:** `python "${CLAUDE_PLUGIN_ROOT}/scripts/claudex_roles.py" --spec <rolle>` liefert seit 30.09.2026 für jede Codex-Rolle `gpt-6.1-sol`/`high` (Effort `high` seit 14.11.2026, vorher `medium`; Modell seit 11.10.2026 Nachfolger von `gpt-6-sol`; mit `gpt-6-sol` war eine echte Plan-Runde ≈ 4:48 min). Der Pin läuft unter ChatGPT-Auth einwandfrei; die Warnung zielt auf die alten `*-codex`-Slugs. Braucht codex-cli ≥ 0.162.1. |
 | Plan als Datei, Codex liest ihn | **Plantext inline in den Prompt.** Codex' Shell-Aufrufe können per Policy blockiert werden und eine frische `PLAN.md` ist oft untracked — dann reviewt Codex den Code, aber nicht den Plan. |
 | `2>/dev/null` | **stderr in eine Datei.** Ein abgelaufener Token liefert exit 0, gültige `thread_id` und eine *leere* Verdict-Datei; der 401 steht nur in stderr. |
 
@@ -176,7 +176,7 @@ codex login status     # "Logged in using ChatGPT" — Abo, kein API-Key
 Fehlt Codex: `npm install -g @openai/codex@0.162.1` (eine benannte Version, nie ungepinnt —
 siehe `docs/betrieb.md`, „Codex heben"), dann `codex login`.
 `~/.codex/config.toml` Sollzustand für die **eigene** Arbeit: `model = "gpt-6.1-sol"`,
-`model_reasoning_effort = "medium"`. Der Wrapper liest diese Datei seit 2.6.0 nicht mehr
+`model_reasoning_effort = "high"` (Standard seit 14.11.2026). Der Wrapper liest diese Datei seit 2.6.0 nicht mehr
 (`--ignore-user-config`); Modell und Effort der Reviews kommen aus der Rollen-Config.
 ⛔ `gpt-5.4`/`-mini` verschwanden am 31.08.2026 aus Codex; `gpt-5.6-terra` ist seit 22.09.2026
 durch `gpt-6-sol` abgelöst.
@@ -421,8 +421,18 @@ Fix: [PR #9](https://github.com/chaseai-yt/claudex-loop/pull/9)). Referenz-Repo 
 4. **Eckpunkte** (gelten immer): Wechsel nie automatisch/still — die
    `CLAUDEX_REVIEWERS`-Reihenfolge ist die Einwilligung, jeder Skip wird mit
    Grund ausgewiesen; Fallback-Runden im Log kennzeichnen
-   (`## Round <n> — <Modell> (via <reviewer>, fallback)`); Runde-1-APPROVED mit
-   < 3 Befunden = ungültig; Verdict ist an den Plan-SHA256 gebunden.
+   (`## Round <n> — <Modell> (via <reviewer>, fallback)`); in den Altmodi (DoD,
+   Doku, Plan-Prompt ohne Angriffsklassen-Fragen) gilt Runde-1-APPROVED mit
+   < 3 Befunden = ungültig — im Angriffsklassen-Modus (`--attack-classes
+   plan|exposure`) verlangt `APPROVED`/`SAFE` stattdessen den vollständigen
+   Abschlussblock AC1–AC10 (Exit 5 = erhalten, aber unvollständig); Verdict ist an
+   den Plan-SHA256 gebunden. Plan- und Exposure-Runden starten **nur** den
+   Plugin-Adapter (`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`),
+   nie die hier installierte `tools/fallback_review.py`; eine lokal veränderte Kopie
+   sperrt den Fallback bis zur Bestätigung `fallback_adapter_switch_ok: <repo-pfad>` in
+   `~/.claude/claudex.yaml` (`attack_classes.py adapter-check`). Der Pfad muss voll
+   qualifiziert sein und genau dem entsprechen, den `adapter-check` in seiner Meldung
+   nennt; er wird nicht aufgelöst, ein Alias bestätigt nichts.
 5. **LM Studio lokal**: Service standardmäßig auf Port 1234. Als Reviewer taugt
    erst ein Modell ab ~27B (Q4; auf einer iGPU ~4–8 min je Review-Runde), ein
    kleineres ist nur Notnagel. Side-Loads gehören in den Modellordner, den
@@ -497,7 +507,8 @@ sammeln: paralleles Anhängen an dieselbe Datei erzeugt Konflikte.
   das loest das Quoting und liefert zugleich das EOF, ohne das `codex exec` ohne TTY haengt.
 - **Modellwahl nach Messung, nicht nach Namen.** Am 30.08.2026 lief `gpt-5.6-sol`/high an
   echten Plänen in den Timeout (exit 143), `gpt-5.6-terra`/high brauchte 1–2 Minuten. Seit
-  30.09.2026 gilt `gpt-6-sol`/medium, gemessen ≈ 4:48 min je echter Runde bei 600 s Timeout.
+  30.09.2026 galt `gpt-6-sol`/medium, gemessen ≈ 4:48 min je echter Runde bei 600 s Timeout; seit
+  14.11.2026 gilt `gpt-6.1-sol`/high (nicht gemessen: Rundenzeit gegen den Timeout beobachten).
 - **`resume` kennt kein `-s`** → read-only beim Resume nur über
   `-c sandbox_mode="read-only"`, sonst erbt der Resume den `config.toml`-Default
   (u. U. `danger-full-access`).

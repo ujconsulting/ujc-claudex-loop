@@ -43,6 +43,7 @@ Am Fork-Punkt (24.08.2026, Upstream-Commit `f8c111d`) bestand das Projekt aus **
 | **Codex-Kontingent leer** | Die Schleife läuft in eine Sackgasse | Kontingent-Prüfung, Fallback-Prüferkette (LM Studio, Ollama, OpenRouter, …), nie automatisch, Egress-Allowlist sperrt im Zweifel (ohne Eintrag kein Versand) | 2.2.0 |
 | **Inspektion nach dem Bau** | Eine Kreuzinspektion, wenn Claude baut | Eigener Inspektor-Prompt (Abnahmekriterien, jede geänderte Datei vollständig, Tests, die nur den Code bestätigen), bis zu **2 Runden**, beurteilt auf dem **gestagten Baum** (`git write-tree`); [`tree_check.py`](./scripts/tree_check.py) lässt nichts in den Commit außer dem Log und der Gate-Marke | 2026-10 |
 | **Abnahme-Gate** | — | [`code-review`](#jenseits-des-plans): `DOD` · `QUALITY` · `SECURITY` · `DOCS` · `TESTS`, bis zu **2 Nachprüfungen**, ein eigener **Exposure-Pass** für alles, was zum Netz zeigt, Claudes `security-review` als beratender Vorfilter. Jeder Plan trägt `claudex-gate: pending; due-after: <step>`, und ein Commit-Hook erinnert, solange es offen ist | 2026-09 |
+| **Angriffsklassen** | „security holes" in einem Satz | Zehn Klassen AC1–AC10 (Stored XSS, IDOR, Forced Browsing, Secrets im Bundle, Zeilenrechte, Prompt Injection, Mass Assignment, Brute Force, Secrets in Git, Uploads) werden in jedem Exposure-Pass und Plan-Review abgefragt; jeder Plan trägt eine Netzflächen-Tabelle mit Pflicht-Testvorlagen ([`docs/attack-classes.md`](./docs/attack-classes.md)); eine Abdeckungsprüfung ([`attack_classes.py`](./scripts/attack_classes.py)) belegt, dass jede Klasse beantwortet ist und nichts dem Urteil widerspricht — Form, nicht Wahrheit. Secret-Scans nur mit den Regeln des Plugins, kein Historien-Scan auf dem Host | 2.9.0 |
 | **Codebase ohne Review-Geschichte** | — | [`audit`](#jenseits-des-plans): in Scheiben geschnittenes Erst-Review, deterministische Werkzeuge zuerst, nummerierte Zeilen, Exposure-Sitzung je exponierter Komponente, eine **Baseline**, damit spätere Reviews nur die Differenz beurteilen | 2026-08 |
 | **Sicherheitsjagd** | — | `audit` Schritt 3c nach Cloudflares `security-audit`: gepinnter, byte-genau geprüfter Skill-Schnappschuss, eingefrorene geschwärzte Eingabe, Jäger **ohne Werkzeuge**, jeder Befund kalt vom anderen Modell verifiziert, nur anhängendes Ledger | 2026-10 |
 | **Doku-Schulden** | — | `docs-backfill`: Claude schreibt Docstrings, eine frische read-only-Sitzung benotet, ob sie *wahr* sind | 2026-09 |
@@ -69,14 +70,14 @@ flowchart LR
     P --> C["⚔️ PLAN REVIEW<br>the adversary attacks it<br>in a read-only sandbox"]
     C -- REVISE --> R["the producer arbitrates<br>and revises"]
     R -- same session --> C
-    C -- APPROVED --> S["✍️ You sign off"]
+    C -- "APPROVED +<br>AC1–AC10 block complete" --> S["✍️ You sign off"]
     C -. MAX_ROUNDS:<br>you break the tie .-> S
     S -. optional .-> D["🔨 BUILD<br>one model writes<br>in sandbox"]
     D --> T["⚙️ PROOF RUN<br>in sandbox"]
     T --> I["🔬 CROSS-INSPECT<br>the other model<br>grades the diff"]
     I --> G["✅ You approve<br>the final diff"]
     I -. default on,<br>a skip is logged .-> V["🧪 ACCEPTANCE GATE<br>dod · quality · security<br>+ docs · tests"]
-    V -. facing the network:<br>then it is required .-> X["🛡️ EXPOSURE PASS<br>own model, own effort<br>SAFE / UNSAFE"]
+    V -. facing the network:<br>then it is required .-> X["🛡️ EXPOSURE PASS<br>own model, own effort<br>AC1–AC10 coverage check<br>SAFE / UNSAFE / INCOMPLETE"]
     V --> G
     X --> G
     classDef producer fill:#d97757,stroke:#7a3a24,color:#fff
@@ -147,7 +148,7 @@ roles:
   plan-review: codex    # Dual draft:  plan: [claude, codex] + plan-review: cross
   build: claude
   code-review: codex
-  exposure-review: codex   # second grader of build — gpt-6.1-sol/medium by default, see ROLES.md
+  exposure-review: codex   # second grader of build — gpt-6.1-sol/high by default, see ROLES.md
   docs: claude
   docs-review: codex
   audit: codex
@@ -167,13 +168,13 @@ Die Grafik unter [Warum](#warum) ist die ganze Schleife auf einer Seite. Im Folg
 
 ```mermaid
 flowchart TD
-    P["PLAN.md<br>read once, hashed, inlined"] --> W["codex_ro.py<br>read-only, isolated,<br>--expect-workdir"]
-    W --> V{"verdict file +<br>wrapper exit"}
-    V -- "exit 3 / 4, empty,<br>no verdict line" --> INV["INVALID round<br>logged, you decide"]
-    V -- "VERDICT: REVISE" --> A["producer arbitrates<br>accepts or rejects,<br>reason logged"]
+    P["PLAN.md<br>copied once (plan-sent-rN),<br>hashed, inlined"] --> W["codex_ro.py<br>read-only, isolated,<br>--expect-workdir"]
+    W --> V{"coverage check<br>attack_classes.py check:<br>AC1–AC10, form not truth"}
+    V -- "exit 3 / 4, empty,<br>no-review" --> INV["INVALID round<br>logged, you decide"]
+    V -- "REVISE, or the<br>block is incomplete" --> A["producer arbitrates<br>accepts or rejects,<br>reason logged"]
     A --> RV["revise PLAN.md<br>every superseded passage too"]
     RV -- "same Codex thread,<br>round + 1" --> W
-    V -- "VERDICT: APPROVED" --> S["you sign off<br>claudex-gate: pending"]
+    V -- "APPROVED +<br>block complete" --> S["you sign off<br>sent copy compared<br>claudex-gate: pending"]
     A -. "MAX_ROUNDS reached" .-> S
     V -. "quota out" .-> FB["fallback protocol<br>wait / switch / skip"]
     classDef producer fill:#d97757,stroke:#7a3a24,color:#fff
@@ -186,7 +187,7 @@ flowchart TD
     class P artifact
 ```
 
-Jede Runde steht in `PLAN-REVIEW-LOG.md`, bevor die nächste beginnt. Eine Runde zählt nur mit einer nicht leeren Antwort, deren letzte Zeile ein Verdikt ist; ein Exit 3 (der Prüfer hat nichts gelesen) oder Exit 4 (der Zug war nicht read-only) ist ungültig, was immer die Antwort sagt.
+Jede Runde steht in `PLAN-REVIEW-LOG.md`, bevor die nächste beginnt. Eine Runde zählt nur mit einer nicht leeren Antwort, deren Abschlussblock — eine Zeile je Angriffsklasse AC1–AC10, dann das Verdikt — `attack_classes.py check` besteht; ein `APPROVED` mit unvollständigem Block zählt als `REVISE`; ein Exit 3 (der Prüfer hat nichts gelesen) oder Exit 4 (der Zug war nicht read-only) ist ungültig, was immer die Antwort sagt.
 
 ### Nach dem Bau — Inspektion, Abnahme-Gate, Commit
 
@@ -250,19 +251,20 @@ Nichts, was Codex schreibt, erreicht den Arbeitsbaum, bevor Claude es gelesen ha
 ```mermaid
 flowchart LR
     D["diff vs BASE_REF<br>+ plan + baseline"] --> PF["security-review<br>pre-filter, advisory,<br>never a verdict"]
-    PF --> SC["scanners<br>gitleaks --redact,<br>grype, hadolint, actionlint"]
+    PF --> SC["scanners<br>scan-verdict (gitleaks, plugin rules),<br>grype, hadolint, actionlint"]
     SC --> CR["fresh Codex session<br>numbered lines in,<br>findings out"]
     CR --> VL["verdict lines<br>DOD · QUALITY · SECURITY<br>· DOCS · TESTS"]
     D --> CL{"faces the<br>network?"}
-    CL -- "yes or unclear" --> EX["exposure pass<br>exposure-review role"]
-    EX --> EV["EXPOSURE:<br>SAFE / UNSAFE"]
+    CL -- "yes or unclear" --> EX["exposure pass<br>exposure-review role<br>AC1–AC10 catalogue"]
+    EX --> CK["coverage check<br>one format rerun at most"]
+    CK --> EV["EXPOSURE:<br>SAFE / UNSAFE / INCOMPLETE"]
     VL --> AR["producer arbitrates,<br>fixes, rechecks ≤ 2"]
     EV --> AR
     classDef producer fill:#d97757,stroke:#7a3a24,color:#fff
     classDef adversary fill:#10a37f,stroke:#0a6b54,color:#fff
     classDef artifact fill:#3d3d3d,stroke:#6b6b6b,color:#fff
     class PF,AR producer
-    class CR,VL,EX,EV adversary
+    class CR,VL,EX,CK,EV adversary
     class D artifact
 ```
 
@@ -275,7 +277,7 @@ flowchart TD
     R["repository<br>no diff, no plan"] --> SL["slices<br>excluded rest reported"]
     SL --> T["deterministic tools first<br>linters, scanners"]
     T --> RS["one read-only session per slice<br>security · quality · docs<br>· tests · rules"]
-    SL --> EXC["exposed components"] --> ES["one exposure session each"]
+    SL --> EXC["exposed components"] --> ES["one exposure session each<br>AC1–AC10 coverage check<br>SAFE / UNSAFE / INCOMPLETE"]
     RS --> BL["baseline<br>docs/audit/DATE-baseline.md"]
     ES --> BL
     SL -. "SECURITY_HUNT=quick / standard / deep" .-> HS["frozen, redacted snapshot<br>pinned Cloudflare skill"]
@@ -451,6 +453,10 @@ eigenen Autor. Alles ist samt Nachweis aufgeschrieben in
 der **zurückgewiesenen** Befunde und der Stellen, an denen dem Rat eines Prüfers
 bewusst nicht gefolgt wurde.
 
+## Umstieg auf 2.9.0 — Angriffsklassen AC1–AC10 und eine Abdeckungsprüfung
+
+Exposure-Pässe und Plan-Reviews fragen jetzt zehn Angriffsklassen ausdrücklich ab und enden in einem festen Abschlussblock (`AC1: <status> — <evidence>` … `AC10`, beim Exposure-Pass zusätzlich `Checked:`, dann die eine Urteilszeile). `scripts/attack_classes.py check` entscheidet aus diesem Block (`DECISION: accept|revise|rerun|unsafe|no-review`); ein `APPROVED` oder `SAFE` mit unvollständigem Block zählt nicht mehr. **Bestehende Pläne brauchen den neuen Abschnitt `## Network surface and attack classes`** — ohne ihn gibt es ein `gap` und damit beim nächsten Review ein `REVISE`, und das ist gewollt. Der Fallback-Adapter hat einen Angriffsklassen-Modus (`--attack-classes plan|exposure`, Exit 5 = erhalten, aber unvollständig), und Plan- und Exposure-Runden starten nur den Adapter des Plugins selbst: eine veränderte `tools/fallback_review.py` oder `scripts/fallback_review.py` im Repo sperrt den Fallback, bis du den Wechsel mit `fallback_adapter_switch_ok: <repo path>` in `~/.claude/claudex.yaml` bestätigst. `audit` empfiehlt `gitleaks git` auf dem Host nicht mehr (es führt die `textconv`-Treiber des Repos aus); Secret-Scans laufen über `attack_classes.py scan-verdict`. CodeRabbit als dritter Prüfer läuft nur nach einem sauberen Scan und nur auf Wunsch. Die Kopien von `tools/fallback_review.py` mit `wrapper_drift.py --repo . --update --update-optional --private-root <dein Projektordner>` aktualisieren (vorher den Diff lesen).
+
 ## Umstieg auf 2.7.2 — Sperr-Diagnose, Fallback-Sperren, ein unveränderlicher Review-Spiegel
 
 Die Meldung des Wrappers über eine Ausgabe, die ein anderer Lauf hält, liest diese Sperrdatei nicht mehr blind: Bis 2.7.1 nutzte sie `read_text()`, folgte damit einem Symlink (und zeigte den Inhalt einer fremden Datei), las eine riesige Datei ganz und blieb an einer FIFO hängen. Jetzt liest POSIX höchstens 200 Byte einer regulären Datei mit einem Link, ohne Links zu folgen; Windows liest den Halter nie und nennt nur den Pfad der Sperre. Anlegen der Sperren und Exit-Codes bleiben unverändert. `scripts/fallback_review.py` nimmt für `--out` und `--append-log` an denselben Sperren teil (siehe [FALLBACK.md](./FALLBACK.md)), und `scripts/review_mirror.py` veröffentlicht unveränderliche Generationen mit Quittung (`--target` ist durch `--root` ersetzt; der alte Spiegel unter `C:\codex-review` wird nicht übernommen — neu spiegeln). Die Kopien von `tools/codex_ro.py` aktualisieren.
@@ -599,7 +605,7 @@ Eine Plugin-Installation verdrahtet `hooks/hooks.json` von selbst; ein manuelles
 - **Docker** (Docker Desktop, Linux-Engine) und das Image `python-test`, einmal von einem Menschen aus `config/sandbox/python-test.Dockerfile` gebaut — der Build-Befehl steht im Dockerfile-Kopf und in `docs/betrieb.md`. Tests, Coverage und Proof-Läufe eines geprüften Repos laufen nur dort; ohne Docker oder Image werden diese Schritte verweigert, es gibt keinen Rückfall auf den Host.
 - **Angemeldet** — einmal `codex login` (jedes ChatGPT-Konto: Free/Plus/Pro/Max)
 - **Modell und Aufwand kommen aus den Rollen, nicht aus deiner Codex-Konfiguration** —
-  `python scripts/claudex_roles.py --spec <role>` löst sie auf (`gpt-6.1-sol/medium` für
+  `python scripts/claudex_roles.py --spec <role>` löst sie auf (`gpt-6.1-sol/high` für
   jede prüfende Rolle, den Exposure-Pass eingeschlossen), und die Review-Skills
   geben sie an den Wrapper weiter; je Rolle überschreibbar in `.claudex.yaml`
   ([ROLES.md](ROLES.md)). Auch `build` bezieht Modell und Effort aus der Rollen-Konfiguration. Die `gpt-5.x-codex`-Slugs meiden: die ChatGPT-Konto-
@@ -633,7 +639,7 @@ Eine Plugin-Installation verdrahtet `hooks/hooks.json` von selbst; ein manuelles
 
 Zum Überschreiben beim Aufruf z. B. `rounds=3` mitgeben.
 
-⛔ **Warum `gpt-6.1-sol`/`medium`:** es hat `gpt-6-sol` am 10.10.2026 abgelöst (gemessen auf codex-cli 0.162.1: ein Lesezugriff führte wirklich einen Befehl aus). `gpt-6-sol` hatte `gpt-5.6-terra` am 22.09.2026 abgelöst, und eine echte Plan-Review-Runde dauerte damit auf codex-cli 0.156.0 ≈ 4:48 min — innerhalb des 600-s-Timeouts. (Der frühere Pin auf `terra` bestand, weil `gpt-5.6-sol` bei hohem Effort am 30.08.2026 in diese Decke lief.) Ein Pin funktioniert unter ChatGPT-Authentifizierung einwandfrei — abgelehnt werden nur die älteren `*-codex`-Slugs.
+⛔ **Warum `gpt-6.1-sol`/`high`:** Seit 14.11.2026 ist der Standard des Auftraggebers für jeden Codex-Lauf `gpt-6.1-sol` mit Effort `high` (vorher `medium`; `high` ist hier nicht gemessen — die Rundenzeit gegen den 600-s-Timeout beobachten, Exit 124). Das Modell hat `gpt-6-sol` am 10.10.2026 abgelöst (gemessen auf codex-cli 0.162.1: ein Lesezugriff führte wirklich einen Befehl aus). `gpt-6-sol` hatte `gpt-5.6-terra` am 22.09.2026 abgelöst, und eine echte Plan-Review-Runde dauerte damit auf codex-cli 0.156.0 ≈ 4:48 min — innerhalb des 600-s-Timeouts. (Der frühere Pin auf `terra` bestand, weil `gpt-5.6-sol` bei hohem Effort am 30.08.2026 in diese Decke lief.) Ein Pin funktioniert unter ChatGPT-Authentifizierung einwandfrei — abgelehnt werden nur die älteren `*-codex`-Slugs.
 
 ## Wenn Codex leerläuft (Fallback-Prüfer)
 
@@ -641,7 +647,7 @@ Die Schleife darf nicht in eine Sackgasse laufen, wenn Codex mitten im Review se
 
 - `scripts/review_mirror.py` — für Repos auf einer Netzwerkfreigabe (Windows): Der eingeschränkte Token der Codex-Sandbox darf keine Freigaben lesen (gemessen 02.11.2026: `S:\`, `O:\`, UNC → Zugriff verweigert, der Lauf endet trotzdem mit Exit 0 und einem Urteil). Das Skript kopiert genau die Pfade aus `.codex/review-scope.txt` des Repos in eine neue, unveränderliche Generation unter `%LOCALAPPDATA%\codex-review\<repo>-<hash>\` und gibt `MIRROR=<Pfad>` aus; der Wrapper wird genau dort gestartet. Es folgt keinen Links (robocopy `/XJ`), weist `.git`, `.env*` und Windows-Pfadaliasse ab, schreibt zuletzt eine Quittung mit Datei-Manifest und bietet `--verify` und `--prune`. Was nicht in der Liste steht, kommt nie in den Spiegel; ohne Liste wird nichts kopiert (Exit 2). Die read-only-Sandbox von Codex kann andere lokale Dateien weiterhin lesen, ältere Generationen eingeschlossen — nach dem Verkleinern eines Scopes `--prune`. Einzelheiten in [docs/betrieb.md](./docs/betrieb.md) Abschnitt 2b.
 - `scripts/codex_usage.py` — verbleibendes 5-Stunden-/Wochenkontingent samt Reset-Zeiten, gelesen aus Codex' lokalen Session-Rollouts (kein API-Aufruf). Wird vor Runde 1 geprüft und bei jedem Fehlschlag mitten in der Schleife herangezogen.
-- `scripts/fallback_review.py` — ein optionaler Ersatzprüfer über jeden OpenAI-kompatiblen Endpunkt (LM Studio und Ollama lokal, OpenRouter, OpenAI, Gemini, Anthropic), konfiguriert über git-ignorierte `.env`-Profile ([.env.example](./.env.example)); `--check` prüft jeden Anbieter vorab (Erreichbarkeit, Auth, verbleibendes OpenRouter-Guthaben) und `--chain` geht die konfigurierte Reihenfolge bis zum ersten brauchbaren durch und weist jeden übersprungenen aus. Env-Vertrag: `CLAUDEX_REVIEWERS=<name,name,…>` (Reihenfolge der Kette) plus je Profil `CLAUDEX_REVIEWER_<NAME>_BASE_URL`, `_MODEL` und `_API_KEY_ENV` (Name der Variablen, die den Schlüssel hält; ein optionales inline `_API_KEY` funktioniert, warnt aber; optional `_TEMPERATURE`/`_MAX_TOKENS`/`_TIMEOUT`). Er sieht nur den Plantext — read-only per Konstruktion, keine Anbieter-Sandbox zu auditieren —, weist Gefälligkeitsfreigaben zurück (APPROVED in Runde 1 mit weniger als 3 Funden ist ungültig) und bindet jedes Verdikt an den SHA256 des Plans.
+- `scripts/fallback_review.py` — ein optionaler Ersatzprüfer über jeden OpenAI-kompatiblen Endpunkt (LM Studio und Ollama lokal, OpenRouter, OpenAI, Gemini, Anthropic), konfiguriert über git-ignorierte `.env`-Profile ([.env.example](./.env.example)); `--check` prüft jeden Anbieter vorab (Erreichbarkeit, Auth, verbleibendes OpenRouter-Guthaben) und `--chain` geht die konfigurierte Reihenfolge bis zum ersten brauchbaren durch und weist jeden übersprungenen aus. Env-Vertrag: `CLAUDEX_REVIEWERS=<name,name,…>` (Reihenfolge der Kette) plus je Profil `CLAUDEX_REVIEWER_<NAME>_BASE_URL`, `_MODEL` und `_API_KEY_ENV` (Name der Variablen, die den Schlüssel hält; ein optionales inline `_API_KEY` funktioniert, warnt aber; optional `_TEMPERATURE`/`_MAX_TOKENS`/`_TIMEOUT`). Er sieht nur den Plantext — read-only per Konstruktion, keine Anbieter-Sandbox zu auditieren —, weist in den Altmodi Gefälligkeitsfreigaben zurück (DoD, Doku, Plan-Prompt ohne Angriffsklassen-Fragen: APPROVED in Runde 1 mit weniger als 3 Funden ist ungültig; in den Angriffsklassen-Modi ist stattdessen ein vollständiger Abschlussblock Pflicht) und bindet jedes Verdikt an den SHA256 des Plans. Plan- und Exposure-Runden starten immer die Plugin-eigene Kopie, `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`.
 - Die Regeln: Ein Wechsel passiert **nie automatisch und nie stillschweigend** — bei bestätigter Erschöpfung hält die Schleife an und der Nutzer wählt *warten* (dieselbe Session nach dem Reset fortsetzen), *wechseln* (Fallback-Runden werden im Log gekennzeichnet; die Freigabe ist schwächer und das Log sagt das) oder *überspringen* (der Plan geht zur Abzeichnung, markiert als nicht cross-reviewed).
 
 Ohne konfigurierte `.env`-Profile ändert sich nichts — Codex bleibt der einzige Prüfer und die Schleife verhält sich genau wie vorher.
@@ -671,7 +677,7 @@ Pfadargumente sind eingegrenzt, und **Schreibziele enger als Lesezugriffe**: Der
 **`--expect-workdir DIR`: der Scope wird zugesichert, nie gewählt.** Das Arbeitsverzeichnis entscheidet über mehr als den geprüften Scope — es entscheidet, welche `AGENTS.md` Codex ungefragt in den Prompt zieht, ist also selbst ein Egress-Parameter, und bis 2.5.0 zeigte nichts das an. Vorfall 11.09.2026: Acht Review-Runden liefen mit dem cwd des Wrappers im Produktiv-Doku-Repo statt im vorgesehenen Wegwerf-Repo, und nichts sagte es. `DIR` muss ein **absoluter** Pfad sein; der Wrapper vergleicht ihn mit seinem eigenen Arbeitsverzeichnis und verweigert — Exit 2 — bei jeder Abweichung, bevor Codex gefunden wird, bevor irgendeine Datei angelegt wird und bevor die Verdikt-Datei der Vorrunde gelöscht wird. Es ist eine **ASSERTION, not a SELECTOR** — it can only refuse, es ändert nie, wo Codex läuft (Default: unset, behaviour as in 2.4.0). Jede andere Schreibweise desselben Orts wird absichtlich abgewiesen — Symlink- oder Junction-Alias, 8.3-Kurzname, `subst`-/Netzlaufwerk-Alias, ein Arbeitsverzeichnis, das selbst über einen Link erreicht wird. Der Wert wird verglichen, **wie er getippt wurde**: toleriert werden nur Groß-/Kleinschreibung und Schrägstrichrichtung (Windows) sowie ein Schluss-Separator — `<cwd>\sub\..`, ein Schlusspunkt oder -leerzeichen und das laufwerksrelative `\repo` werden abgewiesen wie jeder Alias (die erste Fassung schickte den Wert durch `abspath()` und akzeptierte sie alle — gefunden vom Abschluss-Review, nicht von den Tests). Ein relativer Wert, `.`, ein leerer Wert oder jeder UNC-/Gerätepfad (`\\srv\share`, `//srv/share`, `\\?\…`) wird abgewiesen, bevor überhaupt das Dateisystem angefasst wird. Ein verbundenes Netzlaufwerk wird nicht als Netzpfad erkannt — ein akzeptiertes Restrisiko. Die Kopfzeile des Wrappers nennt jetzt immer das Verzeichnis, in dem er tatsächlich lief:
 
 ```
-# codex read-only | exec (new) | gpt-6.1-sol/medium | timeout 600s | wrapper 2.6.1
+# codex read-only | exec (new) | gpt-6.1-sol/high | timeout 600s | wrapper 2.6.1
 #   cwd: D:\…\throwaway-repo   (git repo)
 #   codex-cli 0.162.1
 ```

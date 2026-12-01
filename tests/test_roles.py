@@ -2,7 +2,7 @@
 
 The exposure pass runs on a different model/effort than the acceptance review,
 but the choice lives in the role config, not in the skill. These tests pin the
-contract the skills rely on: `--spec exposure-review` yields gpt-6-sol/medium by
+contract the skills rely on: `--spec exposure-review` yields gpt-6.1-sol/high by
 default (since 2026-09-30 the same as every other Codex role, but still its own
 override entry), the sandbox cannot be overridden per role, and the build's second
 grader is walked by producer_never_reviews like the first.
@@ -36,32 +36,32 @@ def test_exposure_review_is_a_second_grader_of_build():
     assert ("build", "code-review") in cr._pairs()
 
 
-def test_exposure_review_spec_defaults_to_sol_medium_read_only():
+def test_exposure_review_spec_defaults_to_sol_high_read_only():
     (spec,) = cr.actor_spec(_cfg(), "exposure-review")
     assert spec["actor"] == "codex"
     assert spec["model"] == "gpt-6.1-sol"
-    assert spec["effort"] == "medium"
+    assert spec["effort"] == "high"
     assert spec["sandbox"] == "read-only"
 
 
-def test_every_codex_role_defaults_to_gpt61_sol_medium():
+def test_every_codex_role_defaults_to_gpt61_sol_high():
     """K-T1 (2026-09-30): gpt-5.6-terra was superseded by gpt-6-sol, and gpt-6-sol
     by gpt-6.1-sol (2026-10-11, wrapper 2.6.1); every Codex role runs on
-    gpt-6.1-sol/medium, and exposure-review keeps its OWN override entry so it can
+    gpt-6.1-sol/high (effort high since 2026-11-14), and exposure-review keeps its OWN override entry so it can
     still be tuned apart from the others."""
     cfg = _cfg()
     for role, actor in cfg["roles"].items():
         if actor != "codex":
             continue
         (spec,) = cr.actor_spec(cfg, role)
-        assert (spec["model"], spec["effort"]) == ("gpt-6.1-sol", "medium"), role
+        assert (spec["model"], spec["effort"]) == ("gpt-6.1-sol", "high"), role
     assert "exposure-review" in cr.DEFAULTS["actors"]["codex"]["roles"]
 
 
 def test_code_review_spec_is_untouched_by_the_override():
     (spec,) = cr.actor_spec(_cfg(), "code-review")
     assert spec["model"] == "gpt-6.1-sol"
-    assert spec["effort"] == "medium"
+    assert spec["effort"] == "high"
 
 
 def test_sandbox_cannot_be_overridden_per_role():
@@ -89,7 +89,7 @@ def test_spec_cli_prints_model_and_effort(capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert out.startswith("codex ")
-    assert "model=gpt-6.1-sol" in out and "effort=medium" in out and "sandbox=read-only" in out
+    assert "model=gpt-6.1-sol" in out and "effort=high" in out and "sandbox=read-only" in out
 
 
 # --- audit 2026-08-30: the gates could be switched off by the reviewed repo -----

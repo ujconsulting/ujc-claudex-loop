@@ -116,7 +116,7 @@ wo man startet: die Pfadeinsperrung des Wrappers (read/write roots) hängt am
 dieses cwd immer:
 
 ```
-# codex read-only | exec (new) | gpt-6.1-sol/medium | timeout 600s | wrapper 2.6.1
+# codex read-only | exec (new) | gpt-6.1-sol/high | timeout 600s | wrapper 2.6.1
 #   cwd: D:\…\wegwerf-repo   (git repo)          <- oder "(kein git repo)"
 #   codex-cli 0.162.1                             <- mit "(measured against …)" bei Abweichung
 ```
@@ -308,9 +308,12 @@ Zwei weitere Voraussetzungen auf der VM, beide am selben Tag gefunden:
 
 ## 3. Modell, Abschottung und MCP
 
-**Modell: `gpt-6.1-sol`/`medium` für jede Codex-Rolle** (seit 11.10.2026; `gpt-6-sol` wurde am 10.10.2026 durch
+**Modell: `gpt-6.1-sol`/`high` für jede Codex-Rolle** (Effort `high` seit 14.11.2026 auf Vorgabe des
+Auftraggebers, vorher `medium`; `high` ist nicht gemessen — die Rundenzeit beobachten, die Decke ist der
+600-s-Timeout, Exit 124; auch der Bare-Call-Default `DEFAULT_EFFORT` des Wrappers steht seit 2.7.3 auf
+`high` — die Wrapper-Kopien in den Consumer-Repos nachziehen). Modell seit 11.10.2026 (`gpt-6-sol` wurde am 10.10.2026 durch
 `gpt-6.1-sol` abgelöst, gemessen auf codex-cli 0.162.1 — ein Befehl lief wirklich; davor
-`gpt-5.6-terra` → `gpt-6-sol` am 22.09.2026). Mit `gpt-6-sol` gemessen auf codex-cli 0.156.0: eine echte
+`gpt-5.6-terra` → `gpt-6-sol` am 22.09.2026). Mit `gpt-6-sol`/`medium` gemessen auf codex-cli 0.156.0: eine echte
 Plan-Review-Runde ≈ **4:48 min** mit 48 Befehlen — innerhalb des 600-s-Timeouts. Modell und
 Effort kommen aus `claudex_roles.py --spec <rolle>`, nie aus dem Skill. ⛔ codex-cli 0.149.1
 beantwortet `gpt-6-sol` bei jedem Aufruf mit HTTP 400; der Wrapper weist das vorab mit Exit 2
@@ -561,8 +564,16 @@ Eigenschaften, bewusst anders als der Codex-Pfad:
   Plan und bisheriger Log gehen inline. Kein „hoffentlich hält sich die CLI daran".
 - **Kein Session-Gedächtnis** — die API ist stateless; Folgerunden bekommen den bisherigen
   Log per `--log` inline (Ersatz für `resume`).
-- **Anti-Rubber-Stamping** — eine `VERDICT:`-Zeile ist Pflicht; ein APPROVED in Runde 1 mit
-  < 3 nummerierten Befunden gilt als **ungültiges Review** (Exit 3), nicht als Freigabe.
+- **Anti-Rubber-Stamping** — eine `VERDICT:`-Zeile ist Pflicht; in den **Legacy-Modi**
+  (DoD, Docs, Plan-Prompt ohne Angriffsklassen-Fragen) gilt ein APPROVED in Runde 1 mit
+  < 3 nummerierten Befunden als **ungültiges Review** (Exit 3), nicht als Freigabe.
+  In den **Angriffsklassen-Modi** (`--attack-classes plan|exposure`) gilt das Minimum nicht:
+  Dort entscheidet der vollständige Abschlussblock `AC1`-`AC10` (bei Exposure zusätzlich
+  `Checked:`) mit genau einer Urteilszeile und die gemeinsame Coverage-Prüfung
+  (`COMPLETE`/`INCOMPLETE`). Eine erhaltene, aber unvollständige Antwort ist **Exit 5**
+  (kein Wechsel zum nächsten Provider, Antwortdatei bleibt), stdout trägt genau eine
+  `DECISION:`-Zeile. Quelle: `FALLBACK.md` (Abschnitt „The answer contract of the
+  attack-class modes“) und `docs/attack-classes.md`.
 - **Plan-Hash-Bindung** — SHA256 des Plans steht im Verdict-Header; ein Verdict gilt nur
   für exakt diesen Planstand.
 - **Datenschutz umgekehrt** — bei einem lokalen Provider verlässt nichts die Maschine; der

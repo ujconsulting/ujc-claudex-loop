@@ -120,7 +120,7 @@ def _redact_text(run: Run, text: str) -> str:
     work = hunt_io.make_dir(run.tmp, f"r{secrets.token_hex(6)}", base=run.scratch)
     try:
         hunt_io.create_file(work, "t.txt", text.encode("utf-8"), base=run.scratch)
-        redact_payload.redact_tree(work)
+        redact_payload.redact_tree(work, repo_root=run.repo)
         return _read(work / "t.txt", run.scratch).decode("utf-8")
     except redact_payload.RedactError as exc:
         raise HuntError(f"redaction refused, nothing written: {exc}") from exc
@@ -153,7 +153,7 @@ def _redact_values(run: Run, obj):
     try:
         for i, text in enumerate(strings):
             hunt_io.create_file(work, f"s{i:05d}.txt", text.encode("utf-8"), base=run.scratch)
-        redact_payload.redact_tree(work)
+        redact_payload.redact_tree(work, repo_root=run.repo)
         clean = iter([_read(work / f"s{i:05d}.txt", run.scratch).decode("utf-8")
                       for i in range(len(strings))])
     except redact_payload.RedactError as exc:
@@ -366,7 +366,7 @@ def request(run: Run, record: dict) -> Path:
     try:
         hunt_io.create_file(work, "prompt.txt", text.encode("utf-8"), base=run.scratch)
         try:
-            hits = redact_payload.gitleaks_scan(work, work_dir=run.tmp)
+            hits = redact_payload.gitleaks_scan(work, work_dir=run.tmp, repo_root=run.repo)
         except redact_payload.RedactError as exc:
             raise HuntError(f"request refused, scanner failed: {exc}") from exc
     finally:

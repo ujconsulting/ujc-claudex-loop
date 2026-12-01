@@ -278,13 +278,22 @@ def read_regular(path: Path, limit: int = MAX_READ, _after_lstat=None):
         os.close(fd)
 
 
-def read_at(root: Path, rel: str, limit: int = MAX_READ, _after_check=None):
+def read_at(root: Path, rel: str, limit: int = MAX_READ, _after_check=None,
+            allow_absent: bool = False, _after_stat=None):
     """Read root/rel without following ANY link below root (inspection round 2,
     finding 30): on POSIX the parent is reached through anchored directory handles and
-    the leaf is stat-ed and opened relative to it. Windows: path-based (R5-1 residual)."""
+    the leaf is stat-ed and opened relative to it. Windows: path-based (R5-1 residual).
+
+    `allow_absent=True` (plan T29a, B.7; default False keeps every existing caller and
+    its return contract): a missing component is ("absent", <component>) instead of a
+    refusal -- but ONLY when the FIRST lookup of that component, relative to the already
+    opened parent, says it does not exist. After a successful lookup every failure,
+    ENOENT included (the entry vanished), is ("refused", "changed")."""
     parts = [p for p in rel.split("/") if p]
     if not parts or any(p in _BAD_NAMES for p in parts):
         return ("refused", "path")
+    if allow_absent:
+        return _read_at_absent_ok(Path(root), parts, limit, _after_check, _after_stat)
     parent = Path(root).joinpath(*parts[:-1])
     try:
         check_chain(parent, base=root)
@@ -319,6 +328,99 @@ def read_at(root: Path, rel: str, limit: int = MAX_READ, _after_check=None):
             os.close(fd)
     finally:
         os.close(dfd)
+
+
+def _read_at_absent_ok(root: Path, parts: list[str], limit: int, _after_check, _after_stat):
+    """read_at in the allow_absent mode. POSIX: an anchored walk from a handle on the
+    root itself -- no path-based pre-check, so a missing `tools/` is ("absent", "tools"),
+    not ("refused", "link"). Every component is fstatat-ed relative to the open parent
+    (type checked BEFORE any open), opened O_NOFOLLOW|O_DIRECTORY and compared with that
+    stat; the leaf is opened O_NOFOLLOW|O_NONBLOCK, so a FIFO is rejected before it could
+    block. Windows: path-based, lstat per component, reparse points refused (R5-1)."""
+    try:
+        _check_base(root)
+    except HuntIOError:
+        return ("refused", "link")
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return _read_at_absent_ok_windows(root, parts, limit, _after_check, _after_stat)
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return ("refused", "link")
+    try:
+        if _after_check:
+            _after_check()
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        for part in parts[:-1]:
+            try:
+                st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return ("absent", part)
+            except OSError:
+                return ("refused", "changed")
+            if _is_redirect(st):
+                return ("refused", "link")
+            if not stat.S_ISDIR(st.st_mode):
+                return ("refused", "special")
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=fd)
+            except OSError:
+                return ("refused", "changed")
+            os.close(fd)
+            fd = nxt
+            fst = os.fstat(fd)
+            if (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev):
+                return ("refused", "changed")
+        leaf = parts[-1]
+        try:
+            st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return ("absent", leaf)
+        except OSError:
+            return ("refused", "changed")
+        if _is_redirect(st):
+            return ("refused", "link")
+        if not stat.S_ISREG(st.st_mode):
+            return ("refused", "special")
+        if st.st_size > limit:
+            return ("refused", "size")
+        if _after_stat:
+            _after_stat()
+        try:
+            lfd = os.open(leaf, _READ_FLAGS, dir_fd=fd)
+        except OSError:
+            return ("refused", "changed")
+        try:
+            return _read_fd(lfd, st, limit)
+        finally:
+            os.close(lfd)
+    finally:
+        os.close(fd)
+
+
+def _read_at_absent_ok_windows(root: Path, parts: list[str], limit: int, _after_check, _after_stat):
+    if _after_check:
+        _after_check()
+    current = Path(os.path.abspath(root))
+    for i, part in enumerate(parts):
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return ("absent", part)
+        except OSError:
+            return ("refused", "changed")
+        if _is_redirect(st):
+            return ("refused", "link")
+        last = i == len(parts) - 1
+        if not last and not stat.S_ISDIR(st.st_mode):
+            return ("refused", "special")
+    if _after_stat:
+        _after_stat()
+    status, data = read_regular(current, limit)
+    if status != "ok" and data == "missing":
+        return ("refused", "changed")  # it existed at the lstat above
+    return (status, data)
 
 
 def walk_files(root: Path) -> list[str]:

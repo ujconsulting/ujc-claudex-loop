@@ -29,10 +29,11 @@ Messages are ASCII only.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import secrets
-import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -94,12 +95,108 @@ def _checked_report(data, returncode: int) -> list[dict]:
     return data
 
 
-def gitleaks_scan(directory: Path, work_dir: Path | None = None) -> list[dict]:
+def _within(child: str, parent: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.normcase(child), os.path.normcase(parent)]) == \
+            os.path.normcase(parent)
+    except ValueError:
+        return False
+
+
+def _real(path) -> str:
+    return os.path.realpath(os.path.abspath(str(path)))
+
+
+def fully_qualified(path: str, _nt: bool | None = None) -> bool:
+    """A path that names one place regardless of the current directory AND drive.
+
+    Windows: a drive or UNC share followed by a separator (`C:\\x`, `\\\\srv\\share\\x`).
+    `ntpath.isabs()` is not enough: up to Python 3.12 it accepts the drive-less `\\x`,
+    which then resolves against whatever drive is current (inspection round 2, R2-16).
+    `C:x` is drive-relative and refused too. POSIX: a leading `/`. `_nt` lets tests
+    apply the Windows rule on any host; the default follows os.name."""
+    if (os.name == "nt") if _nt is None else _nt:
+        drive, rest = ntpath.splitdrive(path)
+        return bool(drive) and rest[:1] in ("\\", "/")
+    return path.startswith("/")
+
+
+def trusted_which(name: str, *, repo_root, _windows: bool | None = None,
+                  _path: str | None = None, _cwd: str | None = None) -> str | None:
+    """Find a scanner binary without letting the reviewed repo or the working directory
+    choose it (plan T29a, D.12).
+
+    `shutil.which` searches the current directory on Windows with Python 3.10/3.11 and
+    follows the Windows search rule from 3.12 on; a `gitleaks.bat` planted in a repo
+    would run on the host. So: only PATH entries that are fully qualified (on Windows
+    with a drive or UNC share, see fully_qualified), not `.`, and not
+    inside `repo_root` or the current directory; a hit whose realpath lies inside either
+    is dropped too. Windows: only a native `<name>.exe` with a PE header (`MZ`); `.bat`,
+    `.cmd`, `.ps1` and every other PATHEXT hit are refused, because Windows starts batch
+    files through the shell. POSIX: a regular executable file. `repo_root` is required
+    and never derived from the working directory. Returns the realpath or None."""
+    if repo_root is None:
+        raise TypeError("trusted_which() needs repo_root: the reviewed repository")
+    windows = (os.name == "nt") if _windows is None else _windows
+    repo, cwd = _real(repo_root), _real(_cwd if _cwd is not None else os.getcwd())
+    entries = (os.environ.get("PATH", "") if _path is None else _path).split(os.pathsep)
+    candidate_name = name if (not windows or name.lower().endswith(".exe")) else name + ".exe"
+    for entry in entries:
+        entry = entry.strip().strip('"')
+        if not entry or entry == "." or not fully_qualified(entry):
+            continue
+        # Both the entry as written and where it leads: a repo-owned PATH entry that is
+        # a link to elsewhere still lets the repo nominate the scanner.
+        written = os.path.abspath(entry)
+        raw_roots = (os.path.abspath(str(repo_root)),
+                     os.path.abspath(_cwd if _cwd is not None else os.getcwd()))
+        if any(_within(written, root) for root in (repo, cwd) + raw_roots):
+            continue
+        directory = _real(entry)
+        if _within(directory, repo) or _within(directory, cwd):
+            continue
+        candidate = os.path.join(directory, candidate_name)
+        try:
+            st = os.stat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        resolved = _real(candidate)
+        if _within(resolved, repo) or _within(resolved, cwd):
+            continue
+        if windows:
+            if not resolved.lower().endswith(".exe"):
+                continue  # a link named gitleaks.exe that leads to a .bat is a .bat
+            try:
+                with open(resolved, "rb") as fh:
+                    if fh.read(2) != b"MZ":
+                        continue
+            except OSError:
+                continue
+        elif not os.access(resolved, os.X_OK):
+            continue
+        return resolved
+    return None
+
+
+def scanner_env() -> dict:
+    """The environment of a scanner call: no GITLEAKS_CONFIG / GITLEAKS_CONFIG_TOML (they
+    would replace the plugin config), and Windows' NoDefaultCurrentDirectoryInExePath."""
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")}
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    return env
+
+
+def gitleaks_scan(directory: Path, work_dir: Path | None = None, *, repo_root) -> list[dict]:
     """Scan `directory` with the plugin config; the report comes back on stdout and is
-    validated by _checked_report. Raises RedactError on any failure."""
-    exe = shutil.which("gitleaks")
+    validated by _checked_report. Raises RedactError on any failure. `repo_root` is the
+    reviewed repository, excluded from the binary lookup (trusted_which)."""
+    exe = trusted_which("gitleaks", repo_root=repo_root)
     if not exe:
-        raise RedactError("gitleaks not found on PATH; refusing to send anything unscanned")
+        raise RedactError("gitleaks not found on a trusted PATH entry; refusing to send "
+                          "anything unscanned")
     # `-r -` puts the report on stdout (measured 2026-10-27, gitleaks 8.30.1): the raw
     # report, which holds the secret values, never touches the filesystem, so no write
     # of it can be redirected (gate recheck A1-1). `work_dir` is kept for callers.
@@ -108,7 +205,7 @@ def gitleaks_scan(directory: Path, work_dir: Path | None = None) -> list[dict]:
             "-i", str(GITLEAKS_IGNORE), "--ignore-gitleaks-allow", "--no-banner",
             "-f", "json", "-r", "-", "--exit-code", str(LEAK_EXIT)]
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=SCAN_TIMEOUT)
+        done = subprocess.run(argv, capture_output=True, timeout=SCAN_TIMEOUT, env=scanner_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise RedactError(f"gitleaks did not run: {exc}") from exc
     if done.returncode not in (0, LEAK_EXIT):
@@ -223,14 +320,18 @@ def _scan(scanner, root: Path) -> list[dict]:
     return found
 
 
-def redact_tree(root: Path, scanner=None, verify: bool = True) -> RedactResult:
+def redact_tree(root: Path, scanner=None, verify: bool = True, *, repo_root=None) -> RedactResult:
     """Redact every file under `root` in place; raise RedactError on any doubt.
 
     `scanner` defaults to gitleaks_scan, resolved at CALL time so tests can replace it.
+    The default scanner needs `repo_root`, the reviewed repository, which trusted_which
+    keeps out of the binary lookup (plan T29a, D.12): it is required then, never derived.
     """
     root = Path(root)
+    if scanner is None and repo_root is None:
+        raise TypeError("redact_tree() with the default scanner needs repo_root")
     _files(root)  # refuse a linked or special tree BEFORE a scanner walks it
-    scanner = scanner or (lambda d: gitleaks_scan(d))
+    scanner = scanner or (lambda d: gitleaks_scan(d, repo_root=repo_root))
     result = RedactResult()
     _apply(root, _scan(scanner, root), result)
     if verify:
@@ -252,7 +353,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("usage: redact_payload.py <directory>\n")
         return 2
     try:
-        res = redact_tree(Path(args[0]))
+        # The standalone call excludes the scanned directory itself from the lookup.
+        res = redact_tree(Path(args[0]), repo_root=Path(args[0]))
     except RedactError as exc:
         sys.stderr.write(f"redact_payload: REFUSED - {exc}\n")
         return 2

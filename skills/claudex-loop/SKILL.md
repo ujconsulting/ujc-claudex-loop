@@ -148,6 +148,14 @@ _Locked via claudex-loop — by Claude + <user>_
 ## Approach
 <numbered, concrete steps>
 
+## Network surface and attack classes
+<every plan carries this table with all ten rows (AC1 stored XSS, AC2 IDOR/BOLA, AC3 forced browsing and path normalisation, AC4 secrets in the browser bundle, AC5 row-level security, AC6 prompt injection in product AI, AC7 mass assignment, AC8 brute force on login and one-time codes, AC9 secrets in Git and history, AC10 malicious uploads). `yes` = the plan builds or changes something of that class: say where, and copy the class's required test template from ${CLAUDE_PLUGIN_ROOT}/docs/attack-classes.md into `## Verification` as its own item starting with `[AC<n>]`, with this plan's routes and roles in place of the placeholders. `no` = say why not. A plan without any network surface marks all ten `no`, each with its reason. A plan that rolls out a publicly reachable instance adds the sentence: "Before installing a public instance the client may run the security-checker; this plan does not depend on it.">
+
+| class | applies? | where in this plan / why not | required test |
+|---|---|---|---|
+| AC1 | yes or no | <where, or why not> | <`[AC1]` item in Verification, or –> |
+| … one row each for AC2 … AC10 | | | |
+
 ## Key decisions & tradeoffs
 <the contestable choices the interrogation resolved — name them so Codex has something to bite; link any ADRs; mark any locked via the escape hatch>
 
@@ -158,7 +166,7 @@ _Locked via claudex-loop — by Claude + <user>_
 <the confirmed ledger — with sources>
 
 ## Verification
-<how the build proves it works: commands, inputs, expected result. Prove it on the ordinary output of the program that produces the input — real files, real calls, the cases users actually hit — not only on hand-written fixtures shaped like the rule under test. When existing behaviour changes, run old and new code over the same inputs and name the intended differences; any other difference is a finding>
+<how the build proves it works: commands, inputs, expected result. Prove it on the ordinary output of the program that produces the input — real files, real calls, the cases users actually hit — not only on hand-written fixtures shaped like the rule under test. When existing behaviour changes, run old and new code over the same inputs and name the intended differences; any other difference is a finding. Every class marked `yes` above owns an item here that starts with `[AC<n>]` and carries the adapted required test (at least a sentence)>
 
 ## Risks / open questions
 <anything still genuinely open>
@@ -193,7 +201,7 @@ Hand the locked plan to Codex for adversarial review. Mechanics verified end-to-
 - **Start every call from the repo root.** Outside a git repo Codex refuses with
   `Not inside a trusted directory and --skip-git-repo-check was not specified` — and it
   does so *before the model is reached*, so there is no verdict file and no
-  `thread.started` line. That is the same signature as an expired token, which is what
+  `THREAD_ID=` line from the wrapper. That is the same signature as an expired token, which is what
   makes it expensive to diagnose. The wrapper passes `--skip-git-repo-check` and warns
   instead — the flag gates a startup **trust** check and does not widen the sandbox,
   measured on [upstream PR #15](https://github.com/chaseai-yt/claudex-loop/pull/15) and
@@ -201,7 +209,7 @@ Hand the locked plan to Codex for adversarial review. Mechanics verified end-to-
   opposite until 2026-09-09
   proposes the opposite; [issue #10](https://github.com/chaseai-yt/claudex-loop/issues/10) is why we don't).
 - Model and effort come from the role, never from this document or `~/.codex/config.toml`: `python "${CLAUDE_PLUGIN_ROOT}/scripts/claudex_roles.py" --spec plan-review` resolves them and the calls below pass them to the wrapper. Never hand-pick a `gpt-5.x-codex` slug — those 400 on ChatGPT-account auth.
-- **Echo the resolved reviewer before Round 1** so the user can confirm: state the `--spec plan-review` line alongside the resolved tunables, e.g. `Reviewer: codex gpt-6.1-sol/medium — codex-cli 0.162.1` (whatever `--spec` and `codex --version` actually report; both move). If the user objects, stop and let them change the role in `.claudex.yaml` before burning a review round.
+- **Echo the resolved reviewer before Round 1** so the user can confirm: state the `--spec plan-review` line alongside the resolved tunables, e.g. `Reviewer: codex gpt-6.1-sol/high — codex-cli 0.162.1` (whatever `--spec` and `codex --version` actually report; both move). If the user objects, stop and let them change the role in `.claudex.yaml` before burning a review round.
 
 ### Tunables (read from args, else default)
 | Var | Default | Meaning |
@@ -285,6 +293,22 @@ non-default plan cannot be signed off on the strength of a review of `PLAN.md`.
 
 > You are an adversarial reviewer for an implementation plan. Be skeptical and specific — your job is to find what breaks, not to be agreeable. The plan is inlined below in full; review THAT text, and read any repo files you need for context (you are read-only). Identify concrete flaws: security holes, race conditions, missing edge cases, schema conflicts, wrong assumptions, observability gaps, simpler alternatives. For each, give a one-line fix.
 >
+> <!-- claudex-plan-attack-questions:begin -->
+> **Network surface and attack classes.** Every plan carries the table `## Network surface and attack classes`. For each class marked `yes` answer the question; for classes marked `no`, check that the reason holds. A missing table, a missing row, a `yes` without a required test in `## Verification`, or a `no` without a reason is a `gap`.
+> - AC1 Stored XSS: where is text rendered that a user or a model wrote (lists, detail pages, admin views, e-mail, exports)?
+> - AC2 IDOR/BOLA: what is the permission model per object type, who may read, change and delete it, and where is that enforced?
+> - AC3 Forced browsing and path normalisation: where does authentication run (proxy, application or both), and which routes are public by design?
+> - AC4 Secrets in the browser bundle: which keys does the client need, and which build variables are public?
+> - AC5 Row-level security: what is the tenant model, who may see which rows, and which role connects (anon, authenticated, owner)?
+> - AC6 Prompt injection in product AI: which tools can the model call and with whose rights, where are the approval points, and which foreign text reaches the model (retrieval data flow)?
+> - AC7 Mass assignment: what is the role model and the registration flow, which fields may the user set, and who assigns roles?
+> - AC8 Brute force on login and one-time codes: which code type, length and lifetime, what is the limit per account and per code, and what happens after the lockout?
+> - AC9 Secrets in Git and history: where do secrets live, who rotates them, and is a pre-commit hook set up?
+> - AC10 Malicious uploads: what is the upload policy (types, size, storage location, delivery), and who may upload?
+>
+> **Closing block.** Head every finding with a line that starts with `F<n> [CRITICAL|HIGH|MEDIUM|LOW]` (for example `F1 [HIGH] ...`), one id per finding, never reused; a remark that is not a finding goes on a line starting with `Nit:`. End the reply with these lines, nothing after them and no blank line between them: `AC1: <status> — <evidence>` and so on, one line per class from AC1 to AC10 in this order, where `<status>` is `finding F<n>` (several: `finding F<n>, F<m>`), `checked`, `n/a` or `gap`, and `<evidence>` (at least 12 characters) names the plan section you checked or the reason; or, only when every row of the plan's table is `no`, the single line `AC1-AC10: n/a — <reason>`. Then exactly `VERDICT: APPROVED` or `VERDICT: REVISE` as the last line, the only line of the reply that starts with `VERDICT:`. `VERDICT: APPROVED` only when there is no finding and no `gap`.
+> <!-- claudex-plan-attack-questions:end -->
+>
 > The plan's own file list is a starting point, not the review scope. For every shared resource the plan touches — a file it rewrites, a table it writes, a queue, a lock, a cache — enumerate **every** writer of that resource in the repo, then say which ones the plan leaves unfixed. A defect class present in two of three writers is present in the third until you have opened it and shown otherwise. Name the files you did not open, so the gap is recorded rather than assumed empty.
 >
 > Where a code comment claims a guarantee, check that the code actually provides it. A comment describing the precise race it prevents, above code that does not prevent it, is the most reliable place to find a live bug.
@@ -302,12 +326,39 @@ the same double read let an unapproved revision become the dispatched work order
 
 (On greenfield there are no repo files — Codex reviews `PLAN.md` and its `## Assumptions` section on their own merits; the assumption sources give it something concrete to attack.)
 
-### Round 1 — fresh session (capture `thread_id`)
-
-First write the prompt above into `$SCRATCH_DIR/review-prompt.txt` **yourself**, then:
+### Round 1 — fresh session (capture `THREAD_ID`)
 
 ```bash
-ROUND=1
+# Once per invocation: a private, exclusively created folder for everything this run
+# sends and receives -- plan copies, prompts, answers, stderr, check and adapter output.
+# Parallel runs with the same round numbers do not collide. Shell variables do not
+# survive between Bash calls: every later block of this run first sets PLAN_RUN_DIR to
+# the path printed here (and ROUND to the round number), and refuses to run without.
+PLAN_RUN_DIR=$(mktemp -d "$SCRATCH_DIR/plan-review-XXXXXXXX") || exit 2
+echo "PLAN_RUN_DIR=$PLAN_RUN_DIR"
+```
+
+Every round, **before** building the prompt, copy the plan once and build everything from
+that copy — the copy IS the one read: hash it, inline it, and hand the same file to the
+check. The live plan is not read again for the check. The round number is set **here,
+once per round** -- `ROUND=1` in the first round, one higher in each later one -- and
+every later block of the round sets the same `PLAN_RUN_DIR` and `ROUND` again; no block
+increments it. `stage-plan` applies the fallback adapter's source rules (allowed roots,
+credential names, size) to the live plan, creates the copy exclusively and prints its
+hash.
+
+```bash
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" \
+  stage-plan --plan "$PLAN_FILE" --to "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" || exit 2
+```
+
+Then write the prompt above, built from that copy, into `$PLAN_RUN_DIR/review-prompt-r$ROUND.txt` **yourself**, then:
+
+```bash
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 # Model and effort come from the role config. Reading them and not passing them
 # leaves the wrapper on its own defaults — the drift this doctrine exists to stop.
 SPEC=$(python "${CLAUDE_PLUGIN_ROOT}/scripts/claudex_roles.py" --spec plan-review) || exit 2
@@ -315,9 +366,9 @@ MODEL=$(echo "$SPEC" | sed -n 's/.*model=\([^ ]*\).*/\1/p')
 EFFORT=$(echo "$SPEC" | sed -n 's/.*effort=\([^ ]*\).*/\1/p')
 
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$MODEL" --effort "$EFFORT" \
-  --prompt-file "$SCRATCH_DIR/review-prompt.txt" \
-  --out-file "$SCRATCH_DIR/codex-verdict-r$ROUND.txt" \
-  --err-file "$SCRATCH_DIR/codex-stderr-r$ROUND.txt"
+  --prompt-file "$PLAN_RUN_DIR/review-prompt-r$ROUND.txt" \
+  --out-file "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" \
+  --err-file "$PLAN_RUN_DIR/codex-stderr-r$ROUND.txt"
 ```
 
 Wrapper exit 3 (blind) or exit 4 (the read-only sandbox was not applied — `#   applied:`
@@ -332,7 +383,7 @@ prompt to a scratch file you control, and pass it with `--prompt-file`.
 
 The wrapper also pins the sandbox, confines the paths, silences MCP and files stderr in
 one call — `ROUND` is initialised here so the per-round filenames are actually distinct.
-Parse `thread_id` from the `{"type":"thread.started","thread_id":"..."}` line → that's `THREAD_ID`. The critique is in `$SCRATCH_DIR/codex-verdict-r$ROUND.txt`. Confirm success by the verdict file + a `thread.started` line; if neither appears, the run failed (auth/model) — stop and tell the user. stderr goes to a **file**, not `/dev/null`: it carries cosmetic MCP/auth noise, but it is also the ONLY place a quota or auth failure shows up — a 429 or 401 can present as exit 0 + valid `thread_id` + empty verdict file, and without the stderr file that is indistinguishable from a model that said nothing (see [FALLBACK.md](../../FALLBACK.md)).
+Take `THREAD_ID` from the `THREAD_ID=` line the wrapper prints on stdout (`THREAD_ID=<id>`); the raw JSON event stream stays in the wrapper's stream file and never reaches you. Rounds 2..MAX run in a new shell, so carry that id over and set `THREAD_ID=<id>` there. The critique is in `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt`. Confirm success by the verdict file + a `THREAD_ID=` line; if neither appears, the run failed (auth/model) — stop and tell the user. stderr goes to a **file**, not `/dev/null`: it carries cosmetic MCP/auth noise, but it is also the ONLY place a quota or auth failure shows up — a 429 or 401 can present as exit 0 + valid `thread_id` + empty verdict file, and without the stderr file that is indistinguishable from a model that said nothing (see [FALLBACK.md](../../FALLBACK.md)).
 
 > **Do not add `< /dev/null`.** Historically it was mandatory: raw `codex exec` reads
 > stdin *in addition to* the prompt argument, so under a non-interactive driver (Claude
@@ -343,15 +394,17 @@ Parse `thread_id` from the `{"type":"thread.started","thread_id":"..."}` line �
 
 ### Rounds 2..MAX — resume the SAME session (Codex remembers its prior critiques)
 
-Write the re-review prompt to `$SCRATCH_DIR/review-prompt-r$ROUND.txt` (the plan text
+Write the re-review prompt to `$PLAN_RUN_DIR/review-prompt-r$ROUND.txt` (the plan text
 inlined again, per the rule below), then:
 
 ```bash
-ROUND=$((ROUND + 1))
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+: "${THREAD_ID:?set THREAD_ID to the THREAD_ID round 1 printed; empty would start a fresh session}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$THREAD_ID" --model "$MODEL" --effort "$EFFORT" \
-  --prompt-file "$SCRATCH_DIR/review-prompt-r$ROUND.txt" \
-  --out-file "$SCRATCH_DIR/codex-verdict-r$ROUND.txt" \
-  --err-file "$SCRATCH_DIR/codex-stderr-r$ROUND.txt"
+  --prompt-file "$PLAN_RUN_DIR/review-prompt-r$ROUND.txt" \
+  --out-file "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" \
+  --err-file "$PLAN_RUN_DIR/codex-stderr-r$ROUND.txt"
 ```
 
 Same rule on resume: wrapper exit 3 or exit 4 is an INVALID round, whatever the verdict says.
@@ -367,11 +420,16 @@ forever at ~0% CPU under a non-interactive driver without it.
 **Timeout guard (both rounds):** run every `codex exec` / `codex exec resume` with a 10-minute ceiling so any future stall fails loud instead of hanging silently. Via Claude Code's Bash tool, pass `timeout: 600000` on the tool call (the default 2-minute tool timeout is too short for real reviews and would kill them mid-run). In a plain shell, prefix the command with `timeout 600` (Linux / Git Bash) or `gtimeout 600` (macOS via coreutils — stock macOS has no `timeout`). If the ceiling trips, treat it as a failed run: stop and tell the user rather than retrying blind.
 
 ### Each round, after Codex returns
-1. Read `$SCRATCH_DIR/codex-verdict-r$ROUND.txt`; append to `LOG_FILE`: `## Round <n> — Codex` + the full critique.
-2. Grep the **last non-blank line** for the verdict:
-   - `VERDICT: APPROVED` → break to Resolution (converged).
-   - `VERDICT: REVISE` → Claude decides **what's actually worth acting on** (Claude is final arbiter — Codex advises, doesn't command). Revise `PLAN_FILE` — and for every change a disposition makes, change or mark as superseded **every** passage that still states the old behaviour, acceptance criteria and `## Verification` included: search the whole plan for the replaced condition (the flag, field or rule name) before sending the revision. A passage left standing hands the next reviewer, the builder and the inspector a plan that says both. Append `### Claude's response` to `LOG_FILE`: what changed, what was rejected, why. Increment round.
-   - **Anything else — a missing verdict, a malformed one, or an empty file — is an
+1. Read `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt`; append to `LOG_FILE`: `## Round <n> — Codex` + the full critique.
+2. **Decide by the coverage check** (block below), never by grepping the last line. After a
+   wrapper exit 0 it checks exactly this round's answer against the copy that was sent.
+   - `DECISION=accept` (`VERDICT: APPROVED` with a complete block) → break to Resolution (converged).
+   - `DECISION=revise` — `VERDICT: REVISE`, **or an incomplete or contradictory closing block**
+     (an `APPROVED` with a `gap`, a finding head, a missing class, a plan without the
+     network-surface table, a `yes` without its `[AC<n>]` test). An incomplete block counts
+     as `REVISE`: its `REASON:` lines go into the next round as findings, and an `APPROVED`
+     with an incomplete block does not end the loop. Claude decides **what's actually worth acting on** (Claude is final arbiter — Codex advises, doesn't command). Revise `PLAN_FILE` — and for every change a disposition makes, change or mark as superseded **every** passage that still states the old behaviour, acceptance criteria and `## Verification` included: search the whole plan for the replaced condition (the flag, field or rule name) before sending the revision. A passage left standing hands the next reviewer, the builder and the inspector a plan that says both. Append `### Claude's response` to `LOG_FILE`: what changed, what was rejected, why. Then step 3; only when it allows another round does that round set `ROUND` one higher in its copy block.
+   - **`DECISION=no-review`, a missing answer or an empty file — is an
      INVALID ROUND, not a quiet no-op.** There was no third branch here until the audit
      of 2026-08-30, so a reply that ended without a verdict simply fell through: logged,
      uncounted, and the loop went round again learning nothing. Log it as
@@ -391,7 +449,70 @@ forever at ~0% CPU under a non-interactive driver without it.
      the `#   applied:` header line says what ran instead) and the reviewer may have
      written files: check `git status`, log `## Round <n> — INVALID (exit 4, sandbox not
      read-only)`, do not count it as an approval.
-3. If round > `MAX_ROUNDS` → break to Resolution (deadlock).
+3. If `ROUND >= MAX_ROUNDS` → break to Resolution (deadlock). `ROUND` still holds the
+   number of the round just completed (it is set only in the copy block), so `>` would let
+   one round past the cap. Only when `ROUND < MAX_ROUNDS` does the next round start, and
+   only its copy block sets `ROUND` one higher.
+
+The check of step 2:
+
+```bash
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+: "${WRAPPER_EXIT:?set WRAPPER_EXIT to the exit code the wrapper call of this answer returned}"
+if [ "$WRAPPER_EXIT" != 0 ]; then
+  echo "wrapper exit $WRAPPER_EXIT: no plan verdict, log the round INVALID" >&2; exit 2
+fi
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" check --mode plan \
+  --answer "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
+  > "$PLAN_RUN_DIR/check-r$ROUND.txt"
+DECISION_EXIT=$?
+DECISION_SOURCE=check
+DECISION_OUT="$PLAN_RUN_DIR/check-r$ROUND.txt"
+```
+
+Run the check and the `claudex-coverage-decision` block below in **one** Bash call (shell
+variables do not survive between calls). That call is a new shell, separate from the
+wrapper call: start it with `PLAN_RUN_DIR=<path>` and `ROUND=<n>` of this round and
+`WRAPPER_EXIT=<code>` (the exit code that wrapper call returned); the check refuses without
+any of the three, and on a wrapper exit other than 0 it stops before the checker runs --
+an INVALID ROUND as in step 2, never a verdict. `DECISION` is the only thing the skill acts on:
+exactly one `DECISION:` line whose value fits the real exit code (`check`: `accept` only
+on 0 and with exactly one `COVERAGE: COMPLETE` line, `revise`/`rerun`/`unsafe` on 0 or 1; `adapter`: `accept` only on 0, the others on 0
+or 5). Anything else -- exit 2/3, a crash, empty output, no or several `DECISION:` lines,
+a value that does not fit the exit -- is `no-review`.
+
+<!-- claudex-coverage-decision:begin -->
+```bash
+# The one place a skill turns checker or adapter output into a decision (plan T29a, B.6).
+# Inputs: DECISION_SOURCE (check|adapter), DECISION_EXIT (its real exit code) and
+# DECISION_OUT (the file holding its stdout). Output: DECISION=<value>. Taken over only
+# when there is exactly one DECISION: line and the exit code fits it; else no-review.
+DECISION=no-review
+if [ -s "$DECISION_OUT" ]; then
+  # One snapshot of the file; every line that starts with DECISION: counts, a malformed
+  # one included, so a valid line next to a broken one is ambiguous and stays no-review.
+  # Only a CR that ends a line goes (CRLF output); a CR inside a token stays and breaks it.
+  OUT_TEXT=$(awk '{ sub(/\r$/, ""); print }' < "$DECISION_OUT")
+  LINES=$(printf '%s\n' "$OUT_TEXT" | grep -c '^DECISION:')
+  D=$(printf '%s\n' "$OUT_TEXT" | sed -n 's/^DECISION: \([a-z-]*\)$/\1/p')
+  # A checker accept also needs exactly one COVERAGE: line, and that one COMPLETE.
+  COMPLETE=no
+  if [ "$(printf '%s\n' "$OUT_TEXT" | grep -c '^COVERAGE:')" = 1 ] &&
+     printf '%s\n' "$OUT_TEXT" | grep -qx 'COVERAGE: COMPLETE'; then
+    COMPLETE=yes
+  fi
+  if [ "$LINES" = 1 ]; then
+    case "$DECISION_SOURCE:$D:$DECISION_EXIT:$COMPLETE" in
+      check:accept:0:yes | adapter:accept:0:*) DECISION=accept ;;
+      check:revise:[01]:* | check:rerun:[01]:* | check:unsafe:[01]:*) DECISION=$D ;;
+      adapter:revise:[05]:* | adapter:rerun:[05]:* | adapter:unsafe:[05]:*) DECISION=$D ;;
+    esac
+  fi
+fi
+echo "DECISION=$DECISION"
+```
+<!-- claudex-coverage-decision:end -->
 
 ### If Codex dies mid-loop (quota, credits, outage) — degrade, don't dead-end
 
@@ -401,11 +522,51 @@ Full protocol: [FALLBACK.md](../../FALLBACK.md). The short form:
 - **Terminal-failure signals** mid-loop: 429/"usage limit"/401 in the stderr file, or an empty verdict file on exit 0 twice in a row (once = stumble, retry one time).
 - **No blind retries.** Halt, state cause + reset time, and let the USER pick — never automatically, never silently:
   1. **Wait** — resume the same `$THREAD_ID` after the reset (session memory survives).
-  2. **Switch** to a configured fallback reviewer: `python scripts/fallback_review.py --plan "$PLAN_FILE" --log "$LOG_FILE" --round "$ROUND" --append-log "$LOG_FILE" --out "$SCRATCH_DIR/fallback-verdict-r$ROUND.txt"` — any OpenAI-compatible endpoint (LM Studio/Ollama local, OpenRouter, OpenAI, Gemini, Anthropic; profiles in `.env`, see `.env.example`). It sees only plan+log text (read-only by construction), rejects rubber-stamps (round-1 APPROVED with < 3 findings = invalid), and binds the verdict to the plan's SHA256. It writes the round into `LOG_FILE` itself as `## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)`, invalid attempts included — the approval is weaker than a repo-reading Codex round and the log says so in the heading. **`--append-log` is required**, and `--plan` takes the resolved `PLAN_FILE` rather than a literal `PLAN.md`; both were wrong here, which would have failed the escape hatch on its own argument check. A remote reviewer additionally needs `CLAUDEX_EGRESS_ALLOW=<host>` — loopback profiles need nothing.
+  2. **Switch** to a configured fallback reviewer: the **plugin** adapter in its attack-class mode (blocks after this list) — any OpenAI-compatible endpoint (LM Studio/Ollama local, OpenRouter, OpenAI, Gemini, Anthropic; profiles in `.env`, see `.env.example`). It sees only plan+log text (read-only by construction), is judged by the same coverage checker as a Codex round (in this mode the complete closing block replaces the old round-1 minimum finding count), and binds the verdict to the plan's SHA256. It writes the round into `LOG_FILE` itself as `## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)`, invalid attempts included — the approval is weaker than a repo-reading Codex round and the log says so in the heading. **`--append-log` is required**, and `--plan` takes this round's sent copy of the resolved `PLAN_FILE`, never a literal `PLAN.md`; both were once wrong here, which would have failed the escape hatch on its own argument check. A remote reviewer additionally needs `CLAUDEX_EGRESS_ALLOW=<host>` — loopback profiles need nothing.
   3. **Skip** — Phase 2 ends without a verdict; log `## Review skipped — Codex quota exhausted (<window>, resets <time>), decided by <user>` and take the plan to sign-off marked **not cross-reviewed**. Same doctrine as `inspect=off`: skipping yes, silent skipping never.
 
+The fallback round, when the user picked it:
+
+<!-- claudex-plan-fallback:begin -->
+```bash
+# Plan rounds never start a repo copy of the adapter (plan T29a, B.7): the adapter is the
+# plugin file, run isolated, and only when adapter-check lets it.
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
+DECISION_SOURCE=adapter
+DECISION_OUT="$PLAN_RUN_DIR/adapter-r$ROUND.txt"
+DECISION_EXIT=2
+: > "$DECISION_OUT"
+if [ -n "$ADAPTER" ]; then
+  CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
+    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" --round "$ROUND" \
+    --append-log "$LOG_FILE" --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt" > "$DECISION_OUT"
+  DECISION_EXIT=$?
+fi
+```
+<!-- claudex-plan-fallback:end -->
+
+`adapter-check` looks at the two former adapter paths of the target repo
+(`tools/fallback_review.py`, `scripts/fallback_review.py`) without running anything. On
+`ADAPTER: blocked` (exit 1, or any other failure) the block above starts **no** fallback and
+the decision is `no-review`, with the message "local fallback adapter is modified; fallback
+disabled until you confirm the switch to the plugin adapter". The user confirms once per
+repo with the line `fallback_adapter_switch_ok: <repo realpath>` in `~/.claude/claudex.yaml`.
+The value is the fully qualified path `adapter-check` prints, compared as written (an alias confirms nothing).
+The repo copy is never started for plan or exposure rounds; the other modes (DoD, docs) are
+unchanged.
+
+Run the block above and then the `claudex-coverage-decision` block (above) in the same Bash call. The adapter checks
+the answer itself, writes report **and** `effective decision: <DECISION>` into one log entry
+and prints only `DECISION: <value>` on stdout; exit 5 = received but incomplete (`revise`),
+exit 2/3 = no review, no switch to the next provider. On `revise` from an incomplete block
+the log entry's status line lists **every** coverage reason; each goes into the next round
+as a finding, exactly as the `REASON:` lines of a native round do.
+
 ### Resolution (you sign off — final gate)
-- **APPROVED:** present the final `PLAN_FILE`, a 3-bullet summary of what the loop improved, and the round count. **Optional cold-read before sign-off:** the APPROVED came from the thread that negotiated the plan for N rounds — right for checking prior findings, but it can anchor the closing verdict. Offer one extra pass from a FRESH read-only session (same review prompt, plan inlined, no access to the argument) as a cheap anchoring control — the same fresh-eyes mechanism Phase 3 already uses. Its verdict is advisory: a fresh REVISE doesn't reopen the loop, it goes to the user as a flagged disagreement — and it is logged like any round (`## Cold-read — fresh session` + critique verbatim + Claude's per-finding disposition), never only mentioned in the chat. Then ask: *"Interrogated + survived N rounds of Codex. Implement it now — Codex builds it (`/build`), Claude builds it, or stop here?"* Code only on a yes.
+- **APPROVED:** compare the live plan with the approved copy first (see *Before the sign-off* below), then present the final `PLAN_FILE`, a 3-bullet summary of what the loop improved, and the round count. **Optional cold-read before sign-off:** the APPROVED came from the thread that negotiated the plan for N rounds — right for checking prior findings, but it can anchor the closing verdict. Offer one extra pass from a FRESH read-only session (the cold-read prompt below, plan inlined, no access to the argument) as a cheap anchoring control — the same fresh-eyes mechanism Phase 3 already uses. Its verdict is advisory: a fresh REVISE doesn't reopen the loop, it goes to the user as a flagged disagreement — and it is logged like any round (`## Cold-read — fresh session` + critique verbatim + Claude's per-finding disposition), never only mentioned in the chat. Then ask: *"Interrogated + survived N rounds of Codex. Implement it now — Codex builds it (`/build`), Claude builds it, or stop here?"* Code only on a yes.
 - **MAX_ROUNDS hit without APPROVED (deadlock):** do NOT fake convergence. List each unresolved point + Claude's counter-position; hand it to the user to break the tie. A flagged disagreement beats a false "approved." **If the user breaks the tie and decides to build, the build takes the same path as after APPROVED** — Phase 3, the post-build cross-inspection and the closing gate. A plan that ended in deadlock needs the gate more, not less.
 - **Either outcome — write the gate anchor into `PLAN_FILE`.** Append this section as the plan's last one, verbatim apart from the two paths and the due point:
 
@@ -447,6 +608,87 @@ Full protocol: [FALLBACK.md](../../FALLBACK.md). The short form:
   plugin's `gate_reminder` hook reads the marker at `git commit` and reminds — it never
   blocks, because the gate costs quota and quota runs out.
 - **Either outcome, close with the residual risk: which files no round ever opened.** An `APPROVED` verdict covers the surface that was actually read, and rounds tend to keep re-reading the files the plan names. Diff the set of files opened across all rounds against the files touching the same shared state, and report the remainder as **unreviewed** rather than sound. ([upstream PR #12](https://github.com/chaseai-yt/claudex-loop/pull/12))
+
+#### Before the sign-off: compare, and the optional cold-read
+
+```bash
+# The approval holds for the copy that was sent, not for whatever the file says now.
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+python -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$PLAN_RUN_DIR/plan-sent-r$ROUND.md"
+cmp -s -- "$PLAN_FILE" "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" || echo "plan changed since the approving round"
+```
+
+Show the SHA-256. If it prints "plan changed since the approving round", say so at the
+gate: the approval does not carry over automatically.
+
+**Cold-read prompt** (fresh session, no thread to resume):
+
+> You are an adversarial reviewer for an implementation plan and you see it for the first time: no earlier round, no negotiation history. Be skeptical and specific. The plan is inlined below in full; review THAT text, and read any repo files you need for context (you are read-only). For each flaw give a one-line fix.
+>
+> <!-- claudex-plan-attack-questions:begin -->
+> **Network surface and attack classes.** Every plan carries the table `## Network surface and attack classes`. For each class marked `yes` answer the question; for classes marked `no`, check that the reason holds. A missing table, a missing row, a `yes` without a required test in `## Verification`, or a `no` without a reason is a `gap`.
+> - AC1 Stored XSS: where is text rendered that a user or a model wrote (lists, detail pages, admin views, e-mail, exports)?
+> - AC2 IDOR/BOLA: what is the permission model per object type, who may read, change and delete it, and where is that enforced?
+> - AC3 Forced browsing and path normalisation: where does authentication run (proxy, application or both), and which routes are public by design?
+> - AC4 Secrets in the browser bundle: which keys does the client need, and which build variables are public?
+> - AC5 Row-level security: what is the tenant model, who may see which rows, and which role connects (anon, authenticated, owner)?
+> - AC6 Prompt injection in product AI: which tools can the model call and with whose rights, where are the approval points, and which foreign text reaches the model (retrieval data flow)?
+> - AC7 Mass assignment: what is the role model and the registration flow, which fields may the user set, and who assigns roles?
+> - AC8 Brute force on login and one-time codes: which code type, length and lifetime, what is the limit per account and per code, and what happens after the lockout?
+> - AC9 Secrets in Git and history: where do secrets live, who rotates them, and is a pre-commit hook set up?
+> - AC10 Malicious uploads: what is the upload policy (types, size, storage location, delivery), and who may upload?
+>
+> **Closing block.** Head every finding with a line that starts with `F<n> [CRITICAL|HIGH|MEDIUM|LOW]` (for example `F1 [HIGH] ...`), one id per finding, never reused; a remark that is not a finding goes on a line starting with `Nit:`. End the reply with these lines, nothing after them and no blank line between them: `AC1: <status> — <evidence>` and so on, one line per class from AC1 to AC10 in this order, where `<status>` is `finding F<n>` (several: `finding F<n>, F<m>`), `checked`, `n/a` or `gap`, and `<evidence>` (at least 12 characters) names the plan section you checked or the reason; or, only when every row of the plan's table is `no`, the single line `AC1-AC10: n/a — <reason>`. Then exactly `VERDICT: APPROVED` or `VERDICT: REVISE` as the last line, the only line of the reply that starts with `VERDICT:`. `VERDICT: APPROVED` only when there is no finding and no `gap`.
+> <!-- claudex-plan-attack-questions:end -->
+>
+> Do NOT modify any files.
+>
+> `=== BEGIN PLAN (<PLAN_FILE>, sha256 <hash>) ===` … `=== END PLAN ===`
+
+Write this prompt **yourself** into `$PLAN_RUN_DIR/cold-read-prompt.txt`, and inline the
+text of `$PLAN_RUN_DIR/plan-sent-r$ROUND.md` with `ROUND` = the approving round -- the
+approving round's sent copy, the same file the check below gets, with the SHA-256 the
+compare block printed. Never inline the live `PLAN_FILE`: if it changed after the approval,
+the cold-read would review one text and be checked against another. The launch block
+refuses when `ROUND` is unset or the prompt does not contain that copy:
+
+```bash
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to the number of the approving round}"
+python -I -c 'import sys; r = lambda p: open(p, "rb").read().replace(b"\r\n", b"\n"); s = r(sys.argv[1]); sys.exit(0 if s.strip() and s in r(sys.argv[2]) else 1)' "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" "$PLAN_RUN_DIR/cold-read-prompt.txt" || { echo "cold-read not run: the prompt does not inline plan-sent-r$ROUND.md"; exit 2; }
+python tools/codex_ro.py --expect-workdir "$TARGET" --model "$MODEL" --effort "$EFFORT" \
+  --prompt-file "$PLAN_RUN_DIR/cold-read-prompt.txt" \
+  --out-file "$PLAN_RUN_DIR/cold-read-verdict.txt" \
+  --err-file "$PLAN_RUN_DIR/cold-read-stderr.txt"
+```
+
+Wrapper exit 3 (blind) or exit 4 (the read-only sandbox was not applied — `#   applied:`
+line; check `git status`) is an invalid cold-read, whatever it says. The cold-read has no
+fallback reviewer: when Codex cannot run it, report "cold-read not run" (it is optional
+and advisory, never an approval). After exit 0 its answer
+goes through the same check, against the approved copy, and the
+`claudex-coverage-decision` block, in one new Bash call started with `PLAN_RUN_DIR=<path>`,
+`ROUND=<n>` of the approving round and `WRAPPER_EXIT=<code>` of the cold-read wrapper call;
+the check refuses without any of them and stops before the checker on an exit other than 0:
+
+```bash
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to the number of the approving round}"
+: "${WRAPPER_EXIT:?set WRAPPER_EXIT to the exit code the wrapper call of this answer returned}"
+if [ "$WRAPPER_EXIT" != 0 ]; then
+  echo "wrapper exit $WRAPPER_EXIT: no plan verdict, log the cold-read INVALID" >&2; exit 2
+fi
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" check --mode plan \
+  --answer "$PLAN_RUN_DIR/cold-read-verdict.txt" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
+  > "$PLAN_RUN_DIR/check-cold-read.txt"
+DECISION_EXIT=$?
+DECISION_SOURCE=check
+DECISION_OUT="$PLAN_RUN_DIR/check-cold-read.txt"
+```
+
+Its `DECISION` is advisory: `revise` (an incomplete block included) goes to the user as a
+flagged disagreement, `no-review` is logged as an invalid cold-read; neither reopens the loop.
 
 ### PHASE 3 (optional) — BUILD (Codex ↔ Claude, roles flipped)
 

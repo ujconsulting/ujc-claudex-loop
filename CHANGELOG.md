@@ -1,5 +1,104 @@
 # Changelog
 
+## 2.9.0 — 2026-11-27
+
+Ten attack classes AC1–AC10 in the exposure pass, the plan review and the plan frame, with a
+machine check of the answer's form (task T29, plan `T29a-Kern`, Codex-approved in rounds K1–K16).
+
+- **Catalogue in the prompts.** `code-review` Step 2b and `audit` Step 3b carry the byte-identical
+  block `claudex-attack-classes` (one check sentence per class; AC5 corrected against the
+  PostgreSQL docs: no `BYPASSRLS`, `FORCE` only for an owner connection, policies per command);
+  `plan-review` Step 2, `claudex-loop` Phase 2 and its cold-read carry `claudex-plan-attack-questions`,
+  identical to `PLAN_ATTACK_QUESTIONS` in `fallback_review.py`. The CRITICAL rule for an
+  unauthenticated reachable route stays. No ASVS/CWE numbers, no Semgrep rule ids.
+- **Closing block and checker.** Answers end in `AC1: <status> — <evidence>` … `AC10`
+  (exposure: plus `Checked:`), then exactly one verdict line; finding heads are
+  `F<n> [CRITICAL|HIGH|MEDIUM|LOW]`. `attack_class_coverage()` (pure function in
+  `fallback_review.py`) checks order, status, evidence, verdict position, dangling and duplicate
+  ids, `SAFE` with CRITICAL/HIGH, `APPROVED` with a `gap` or any head, and the plan's own table
+  (one table, ten rows, `yes`/`no`, a reason, an `[AC<n>]` item of at least 40 characters in
+  `## Verification` for every `yes`). Form, not truth.
+- **New `scripts/attack_classes.py`.** `check` (ASCII, `COVERAGE:`/`RESULT:`/`DECISION:`, exit
+  0/1/2, loaded from its own directory with `python -I -B`), `scan-verdict` and `adapter-check`.
+  One decision table (`coverage_decision`) for CLI, skills and adapter; the skills share one bash
+  block `claudex-coverage-decision` that takes a `DECISION:` line only when the exit fits it.
+  Exposure: one format rerun, an `UNSAFE` signal is never replaced; plan: an incomplete block
+  counts as `REVISE`. Plan rounds send a private copy (`plan-sent-r<n>.md` in an exclusive
+  `plan-review-*` folder), check against it, and compare it with the live plan at sign-off.
+- **Fallback adapter.** `--attack-classes plan|exposure` and `--attempt`: the same checker,
+  exit **5** for a received but incomplete answer (no switch to the next provider), report and
+  `effective decision:` in one log entry (decision as metadata first, report quoted with `> `),
+  stdout exactly one `DECISION:` line, diagnostics on stderr. Verdict and finding heads are also
+  checked on the raw reply including `<think>` and a separate reasoning field (a hidden head or
+  hidden UNSAFE signal is exit 5, never a complete SAFE status); the response shape is checked
+  before field access; `--attempt` is 1 or 2 and usage errors print `DECISION: no-review`
+  (exit 2). The confined reader canonicalises only the allowed root and walks below it without following
+  any link,
+  refuses non-regular files and checks the opened handle against what it checked. The plan is read once (hash and prompt from the same bytes). The minimum finding count
+  stays for the legacy modes only. Plan and exposure rounds start only the plugin's adapter;
+  `adapter-check` blocks the fallback while `tools/` or `scripts/fallback_review.py` in the target
+  repo differs from every released version (`config/fallback_adapter_releases.txt`) until
+  `fallback_adapter_switch_ok: <repo>` is set in `~/.claude/claudex.yaml`. The value must be
+  fully qualified (Windows: drive or UNC share) and equal the path `adapter-check` prints; it is
+  not resolved, so an alias confirms nothing. The absence decision is one reparse-aware walk
+  (no Windows pre-walk), and a pinned released adapter fixture must pass `adapter-check`.
+  Scanner lookup (`trusted_which`) also accepts fully qualified PATH entries only.
+  `hunt_io.read_at(..., allow_absent=True)` reports a missing path as `absent` through an anchored
+  walk; every existing caller is unchanged.
+- **AC9, secret scans.** `audit` no longer recommends `gitleaks git .` (it runs the repository's
+  `textconv`); history scanning moves to T33. Every skill scan goes through `scan-verdict`
+  (plugin config and empty ignore file, `--ignore-gitleaks-allow`, `--redact`, `--exit-code 99`,
+  report on stdout, `GITLEAKS_CONFIG*` removed, 300 s limit; only exit 0 with `[]` is clean).
+  `redact_payload.trusted_which(name, repo_root=…)` (required argument) keeps the reviewed repo
+  and the working directory out of the binary lookup and takes on Windows only a PE `gitleaks.exe`;
+  all four hunt scan paths pass the target repo. CodeRabbit as third reviewer runs only after a
+  clean scan and only on request, and the skill names the unscanned old side of the diff.
+- **Checker strictness (closing gate).** Native `check` and the fallback adapter share one coverage
+  rule (`checked_coverage`): a `SAFE` closing block next to an UNSAFE signal is now
+  `COVERAGE: INCOMPLETE` with `DECISION: unsafe` (native exit 1, fallback exit 5) instead of a
+  complete block with exit 0. `<think>`/`</think>` tags count as line breaks, so a finding head or
+  verdict right behind a tag is seen. Table body rows follow GFM (a row without pipes is still a
+  row and is validated). On Windows the credential-name rule is also applied to the long name of
+  the opened handle, so an 8.3 short name cannot slip a credential file past it. The native check
+  counts verdict lines over the same reasoning regions as the fallback. Contents of raw HTML
+  literal blocks (`<pre>`, `<script>`, `<style>`, `<textarea>`) are hidden like fenced code.
+  In attack-class mode a refused or unreadable input ends in exit 2 with `DECISION: no-review`
+  (it was exit 1).
+- **Upgrade note: native plan reviews are restricted too.** `attack_classes.py stage-plan` applies
+  the fallback reader's limits to every plan round, native Codex included: at most 4 MiB, no file
+  whose name matches the credential-name filter, no link anywhere below the allowed root. A native
+  review can therefore stop at `stage-plan`, before the wrapper starts. Shrink or rename the plan
+  or move it below the root without links; there is no switch to turn the limits off.
+- **Docs.** `docs/attack-classes.md` (criteria, questions, checks, required test templates,
+  sources), the plan frame's `## Network surface and attack classes`, `FALLBACK.md` (answer
+  contract; the direct `codex exec` example is gone), `setup`, both READMEs (row, four diagrams,
+  upgrade note). Existing plans without the table get a `gap` on their next review, on purpose.
+- **After the post-build inspection.** The checker parses one newline convention, requires the
+  table's header and delimiter row, ignores fenced code and HTML comments, counts only indented
+  continuation lines of a test item, requires both `Checked:` fields, canonical class numbers and
+  a capitalised verdict, refuses an extra class row, and stays linear on large malformed input.
+  New `attack_classes.py stage-plan` makes each plan round's sent copy through the adapter's
+  confined reader (roots, credential names, size) and creates it exclusively; every file of a
+  plan round lives in the run folder, and each block refuses to run without `PLAN_RUN_DIR` and
+  `ROUND`. The shared decision block reads one snapshot and counts every `DECISION:` line. The
+  adapter records non-text content as `no-review`, reads the unsafe signal from the whole reply
+  and logs every coverage reason. The adapter switch needs an absolute path; the scanner lookup
+  also checks the PATH entry as written and, on Windows, the resolved target's `.exe`.
+- Tests: `test_attack_classes.py`, `test_fallback_attack_classes.py`, `test_scan_verdict.py`,
+  `test_adapter_switch.py`, `test_attack_class_contracts.py`, `test_attack_classes_hardening.py`;
+  hunt and fallback fixtures follow the new required arguments.
+
+## 2.8.4 — 2026-11-14
+
+- Default effort of every Codex role is now `high` (was `medium`); the model stays `gpt-6.1-sol`
+  (decision of the client, 2026-11-14: standard for all Codex runs is `gpt-6.1-sol`/`high`).
+  Changed in `claudex_roles.py` (actor and the `exposure-review` entry), `.claudex.yaml.example`,
+  `ROLES.md`, `README.md`, `README_DE.md`, `docs/betrieb.md` and the skill texts. `high` is not
+  measured here: watch the round time against the 600 s timeout (exit 124). Wrapper 2.7.3:
+  `DEFAULT_EFFORT` in `codex_ro.py` is `high` too (a test requires resolver and wrapper to agree);
+  the copies of `tools/codex_ro.py` in consumer repos need updating (`wrapper_drift.py`).
+  Fallback chain (LM Studio, OpenRouter) is untouched.
+
 ## 2.8.3 — 2026-11-03
 
 - `sandbox_proxy.py`: `Proxy` and `serve` no longer default to binding every interface; each

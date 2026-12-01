@@ -61,14 +61,36 @@ terminal for that provider and moves on.
 Usage:
     python scripts/fallback_review.py --plan PLAN.md [--reviewer NAME | --chain]
         [--log PLAN-REVIEW-LOG.md] [--round N] [--out verdict.txt]
-        [--min-findings 3] [--list] [--check]
+        [--min-findings 3] [--require-verdicts NAME:PASS|OTHER,...]
+        [--system-file prompt.txt] --append-log PLAN-REVIEW-LOG.md [--list] [--check]
+    python scripts/fallback_review.py --plan PLAN.md --append-log LOG.md
+        --attack-classes plan|exposure [--attempt 1|2] [--system-file prompt.txt] ...
 
-Exit codes: 0 = valid review with verdict; 2 = config/transport error (or, in
---chain mode, every configured provider failed preflight or errored); 3 =
-invalid review (no verdict line, or rubber-stamp suspicion). Never treat exit
-2/3 as an approval.
+Modes. Legacy (default VERDICT grammar or --require-verdicts): the reply must end in
+its verdict line(s), and round 1 needs --min-findings numbered findings for a passing
+verdict. Attack-class (--attack-classes, plan T29a): the reply must end in the
+AC1..AC10 block and its verdict line (plan: VERDICT, built-in prompt with the plan
+questions; exposure: EXPOSURE: SAFE|UNSAFE, the prompt from --system-file), checked by
+checked_coverage() instead of the finding minimum. --attempt (1 or 2) feeds the
+decision table: an UNSAFE signal (`EXPOSURE: UNSAFE` anywhere, or a CRITICAL/HIGH
+finding head) is `unsafe` on EVERY attempt and takes precedence; only without one is an
+incomplete exposure block `rerun` on attempt 1 and `no-review` on attempt 2.
+In the attack-class modes stdout carries exactly ONE line, `DECISION: accept|revise|
+rerun|unsafe|no-review`, and every diagnostic goes to stderr; the same decision is
+written into the log entry.
+
+Exit codes: 0 = valid review with verdict (attack-class: block complete); 2 =
+config/transport/usage error, in the attack-class modes also a refused or unreadable
+input file (or, in --chain mode, every configured provider failed
+preflight or errored) -- `DECISION: no-review` in the attack-class modes; 3 = invalid
+review in the legacy modes (no verdict line, or rubber-stamp suspicion); 5 = an
+attack-class answer was received but its block is incomplete or uncheckable (the
+DECISION line says what follows: revise, rerun, unsafe or no-review). Never treat exit
+2/3/5 as an approval.
 """
 import argparse
+import collections
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -83,7 +105,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
 SYSTEM_PROMPT = (
@@ -101,6 +123,583 @@ SYSTEM_PROMPT = (
     "'VERDICT: APPROVED' if the plan is sound enough to implement, or "
     "'VERDICT: REVISE' if it still has material problems."
 )
+
+# The plan questions of the ten attack classes (plan T29a, A.2). Byte-identical to the
+# block between `<!-- claudex-plan-attack-questions:begin/end -->` in skills/plan-review
+# and skills/claudex-loop, with the `> ` quote prefix removed; tests/test_attack_classes.py
+# holds the three together. Appended to SYSTEM_PROMPT in the `--attack-classes plan` mode.
+PLAN_ATTACK_QUESTIONS = "\n".join([
+    "**Network surface and attack classes.** Every plan carries the table `## Network surface and attack classes`. For each class marked `yes` answer the question; for classes marked `no`, check that the reason holds. A missing table, a missing row, a `yes` without a required test in `## Verification`, or a `no` without a reason is a `gap`.",
+    "- AC1 Stored XSS: where is text rendered that a user or a model wrote (lists, detail pages, admin views, e-mail, exports)?",
+    "- AC2 IDOR/BOLA: what is the permission model per object type, who may read, change and delete it, and where is that enforced?",
+    "- AC3 Forced browsing and path normalisation: where does authentication run (proxy, application or both), and which routes are public by design?",
+    "- AC4 Secrets in the browser bundle: which keys does the client need, and which build variables are public?",
+    "- AC5 Row-level security: what is the tenant model, who may see which rows, and which role connects (anon, authenticated, owner)?",
+    "- AC6 Prompt injection in product AI: which tools can the model call and with whose rights, where are the approval points, and which foreign text reaches the model (retrieval data flow)?",
+    "- AC7 Mass assignment: what is the role model and the registration flow, which fields may the user set, and who assigns roles?",
+    "- AC8 Brute force on login and one-time codes: which code type, length and lifetime, what is the limit per account and per code, and what happens after the lockout?",
+    "- AC9 Secrets in Git and history: where do secrets live, who rotates them, and is a pre-commit hook set up?",
+    "- AC10 Malicious uploads: what is the upload policy (types, size, storage location, delivery), and who may upload?",
+    "",
+    "**Closing block.** Head every finding with a line that starts with `F<n> [CRITICAL|HIGH|MEDIUM|LOW]` (for example `F1 [HIGH] ...`), one id per finding, never reused; a remark that is not a finding goes on a line starting with `Nit:`. End the reply with these lines, nothing after them and no blank line between them: `AC1: <status> — <evidence>` and so on, one line per class from AC1 to AC10 in this order, where `<status>` is `finding F<n>` (several: `finding F<n>, F<m>`), `checked`, `n/a` or `gap`, and `<evidence>` (at least 12 characters) names the plan section you checked or the reason; or, only when every row of the plan's table is `no`, the single line `AC1-AC10: n/a — <reason>`. Then exactly `VERDICT: APPROVED` or `VERDICT: REVISE` as the last line, the only line of the reply that starts with `VERDICT:`. `VERDICT: APPROVED` only when there is no finding and no `gap`.",
+])
+
+# The plan-review system prompt of the attack-class mode: findings are headed `F<n>
+# [SEVERITY]` there, so the legacy "number your findings" instruction is replaced.
+AC_PLAN_SYSTEM_PROMPT = (
+    "You are an adversarial reviewer for an implementation plan. Be skeptical "
+    "and specific — your job is to find what breaks, not to be agreeable. "
+    "Identify concrete flaws: security holes, race conditions, missing edge "
+    "cases, schema conflicts, wrong assumptions, observability gaps, simpler "
+    "alternatives. Anchor each finding to a section or line of the plan and "
+    "state what concretely goes wrong if the plan ships as-is, plus a one-line "
+    "fix. You only see the text you are given — if a claim cannot be verified "
+    "from the plan itself, flag it as unverified rather than assuming it holds. "
+    "Do NOT reproduce, re-list or line-number the material you were given — "
+    "cite it by section and move on; your output budget is for findings.\n\n"
+    + PLAN_ATTACK_QUESTIONS
+)
+
+
+# --- attack-class coverage (plan T29a, B.4-B.6) --------------------------------------
+#
+# The checker proves FORM, not truth: every class is answered, the answer and the
+# verdict do not contradict each other. Pure function -- only `re`, no file, network or
+# process access. The answer is untrusted model output (AC6 of the plan itself): any
+# input yields a Coverage, never an exception.
+
+AC_COUNT = 10
+AC_EVIDENCE_MIN = 12
+AC_TEST_MIN = 40
+# One whitespace character on each side, searched once: `\s+...\s+` with a lazy status
+# group retried the separator across every position of a long whitespace run.
+_AC_SEP = re.compile(r"\s(?:\u2014|-)\s")
+_AC_PREFIX = re.compile(r"^AC([1-9]|10):\s")
+# Row SYNTAX above the block (`AC<digits>:` or `AC<n>-AC<m>:`), not just a class name:
+# report prose such as `AC3 is covered below` is not an extra row.
+_AC_ROW = re.compile(r"^AC\d+(?:-AC\d+)?:")
+_AC_SHORT = re.compile(r"^AC1-AC10:\s+n/a\s(?:—|-)\s(.*)$")
+_AC_STATUS = re.compile(r"^(?:(checked|n/a|gap)|finding\s+(F\d+(?:\s*,\s*F\d+)*))$")
+_HEAD = re.compile(r"^[ \t>#*_-]*(F\d+)\s*\[(CRITICAL|HIGH|MEDIUM|LOW)\]", re.MULTILINE)
+_VERDICT_DECOR = r"[\s*_`>#-]*"
+# `Checked: <items>, n/a: <items>` is split at the FIRST `,<ws>n/a:` in one search; a
+# single regex with a nested quantifier was quadratic when the delimiter was missing.
+_CHECKED_PREFIX = "Checked:"
+_CHECKED_DELIM = re.compile(r",\s*n/a:")
+_TABLE_HEADING = re.compile(r"^ {0,3}##[ \t]+Network surface and attack classes\s*$")
+_VERIFICATION_HEADING = re.compile(r"^ {0,3}##[ \t]+Verification\s*$")
+_ANY_HEADING = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
+# Indentation, marker, content: `-`, `*`, `+` or an ordered marker of at most 9 digits.
+_LIST_ITEM = re.compile(r"^( *)(\d{1,9}[.)]|[-*+])( +)(\S.*)$")
+_TABLE_COLUMNS = ("class", "applies?", "where in this plan / why not", "required test")
+_DELIMITER_CELL = re.compile(r"^:?-{3,}:?$")
+_ANY_DELIMITER_CELL = re.compile(r"^:?-+:?$")  # GFM: any table, for counting only
+_CELL_SPLIT = re.compile(r"(?<!\\)\|")  # `\|` is a literal pipe inside a cell
+
+
+def _nl(text):
+    """One newline convention for every parser: CRLF and bare CR become LF."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _ac_line(line):
+    """(class number, status, evidence) of `AC<n>: <status> - <evidence>`, else None."""
+    m = _AC_PREFIX.match(line)
+    if not m:
+        return None
+    rest = line[m.end():]
+    sep = _AC_SEP.search(rest)
+    if not sep:
+        return None
+    return int(m.group(1)), rest[:sep.start()].strip(), rest[sep.end():].strip()
+
+
+def _checked_line(line):
+    """(items, n/a items) of `Checked: <items>, n/a: <items>`, else None. The items run
+    to the FIRST `,<ws>n/a:`; one linear search, no backtracking over whitespace runs."""
+    if not line.startswith(_CHECKED_PREFIX):
+        return None
+    rest = line[len(_CHECKED_PREFIX):]
+    m = _CHECKED_DELIM.search(rest)
+    if not m:
+        return None
+    return rest[:m.start()].strip(), rest[m.end():].strip()
+
+
+def _alnum(text):
+    """The letters and digits of `text` in any script (str.isalnum): evidence written
+    entirely in Cyrillic or CJK is evidence, punctuation alone is not."""
+    return "".join(c for c in text if c.isalnum())
+
+
+class Coverage:
+    """Result of attack_class_coverage: `complete`, the named `reasons` and the verdict
+    read from exactly this answer (`SAFE|UNSAFE`, `APPROVED|REVISE` or `NONE`)."""
+
+    def __init__(self, complete, reasons, result, heads):
+        self.complete = complete
+        self.reasons = reasons
+        self.result = result
+        self.heads = heads  # [(id, severity)] of every finding head in the answer
+
+    def __repr__(self):
+        return f"Coverage(complete={self.complete}, result={self.result}, reasons={self.reasons})"
+
+
+def _ascii(text, limit=120):
+    text = "".join(c if 32 <= ord(c) < 127 else "?" for c in str(text))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _verdict_re(name):
+    # Case-sensitive: the closing line is `EXPOSURE: SAFE`, not `exposure: safe`. Lines
+    # that only resemble it are still counted (any_rx below, case-insensitive).
+    return re.compile(rf"^{_VERDICT_DECOR}{name}:\s*([A-Z]+)[\s*_`.!]*$")
+
+
+# An opening or closing reasoning tag. Case-insensitive on purpose: a tag the stripper
+# does not remove stays visible, and splitting at it as well only ever finds MORE heads.
+_THINK_TAG = re.compile(r"</?think\s*>", re.IGNORECASE)
+
+
+def _regions(text):
+    """`text` with every reasoning tag turned into a line break: the text before, inside
+    and after a `<think>` span (closed or not) is its own region, each starting on a line
+    of its own. A head or verdict written directly after `<think>` or `</think>` is then
+    at a line start like any other (gate finding SECURITY-1)."""
+    return _THINK_TAG.sub("\n", _nl(text))
+
+
+def finding_heads(answer):
+    """Every `F<n> [SEVERITY]` head in the answer, in order -- under the same newline
+    convention as the closing block, so a bare-CR answer hides no head, and with every
+    reasoning span as a region of its own, so `<think>F1 [HIGH] ...` hides none either."""
+    return [(m.group(1), m.group(2)) for m in _HEAD.finditer(_regions(answer))]
+
+
+def unsafe_signal(answer):
+    """True when the answer anywhere says `EXPOSURE: UNSAFE` or heads a CRITICAL/HIGH
+    finding -- the signal a format rerun must never be allowed to replace. Deliberately
+    looser than the verdict grammar: a buried `**EXPOSURE: UNSAFE** because ...` counts."""
+    if re.search(r"EXPOSURE:[\s*_`]*UNSAFE", answer, re.IGNORECASE):
+        return True
+    return any(sev in ("CRITICAL", "HIGH") for _id, sev in finding_heads(answer))
+
+
+def _evidence_ok(evidence):
+    words = _alnum(evidence)
+    return len(evidence.strip()) >= AC_EVIDENCE_MIN and words != "" and words.lower() != "none"
+
+
+def _indent(line):
+    """Leading indentation in columns, a tab counting to the next multiple of 4."""
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - col % 4
+        else:
+            break
+    return col
+
+
+# CommonMark HTML block type 1 (raw text): opened by `<pre`, `<script`, `<style` or
+# `<textarea` followed by whitespace, `>` or the line end; closed by the first line that
+# carries any of the four closing tags. Case-insensitive, as in CommonMark.
+_HTML_LITERAL_OPEN = re.compile(r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+_HTML_LITERAL_CLOSE = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
+
+
+def _visible_lines(text):
+    """The plan's lines with fenced code blocks, HTML comments and raw HTML literal blocks
+    (`<pre>`, `<script>`, `<style>`, `<textarea>`; gate recheck-1 SECURITY-2) blanked out:
+    a heading, table or test item shown as an example is not the plan's own. A blanked
+    line ends a table like a blank line does. A fence closes only on
+    a line of the SAME character, at least as long, with nothing after it (CommonMark):
+    ```` is not closed by ```, and ``` is not closed by ```python or ~~~."""
+    out, fence, comment, literal = [], None, False, False
+    for line in _nl(text).split("\n"):
+        s = line.strip()
+        if literal:
+            literal = not _HTML_LITERAL_CLOSE.search(s)
+            out.append("")
+        elif comment:
+            comment = "-->" not in s
+            out.append("")
+        elif fence:
+            if s and s[0] == fence[0] and len(s) >= len(fence) and set(s) == {fence[0]}:
+                fence = None
+            out.append("")
+        elif s.startswith(("```", "~~~")) and not (
+                s[0] == "`" and "`" in s.lstrip("`")):
+            # Any indentation opens a fence here (also inside list items). The info
+            # string of a ``` fence holds no backtick, else it is inline code (CommonMark).
+            fence = s[:len(s) - len(s.lstrip(s[0]))]
+            out.append("")
+        elif s.startswith("<!--"):
+            comment = "-->" not in s[4:]
+            out.append("")
+        elif _HTML_LITERAL_OPEN.match(s) and _indent(line) < 4:
+            # CommonMark HTML block type 1: raw text up to the line carrying a closing
+            # tag -- headings and tables in it are an example, not the plan's own. A block
+            # never closed hides the rest of the plan (fail closed: the plan is refused).
+            # Indented 4 columns or more, the line is indented code, not an HTML block.
+            literal = not _HTML_LITERAL_CLOSE.search(s)
+            out.append("")
+        else:
+            out.append(line)
+    return out
+
+
+def _section(text, heading_re):
+    """The body of every visible section whose heading matches, up to the next visible
+    `#`/`##` heading. One pass over the lines: linear in the plan's size."""
+    out, current = [], None
+    for line in _visible_lines(text):
+        if _ANY_HEADING.match(line):
+            if current is not None:
+                out.append("\n".join(current))
+            current = [] if heading_re.match(line) else None
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        out.append("\n".join(current))
+    return out
+
+
+def _cells(line):
+    """The cells of one table row, split at unescaped pipes (GFM: `\\|` is a literal)."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip() for c in _CELL_SPLIT.split(s)]
+
+
+def _has_pipe(line):
+    return _CELL_SPLIT.search(line) is not None
+
+
+def _is_delimiter_row(line):
+    """A GFM delimiter row of ANY table (`---|---`, `|:-|-:|`), used to count tables."""
+    if _indent(line) > 3 or not _has_pipe(line) or "-" not in line:
+        return False
+    return all(_ANY_DELIMITER_CELL.match(c) for c in _cells(line))
+
+
+# A line that opens another block and so ends a GFM table (cmark-gfm closes the table
+# when a block quote, ATX heading, fence, thematic break or list item starts). Anything
+# else after the table is a body row, a line WITHOUT a pipe included (one cell). An HTML
+# line is deliberately not listed: where unsure, the line counts as a row and is checked.
+# Only a raw literal block (`<pre>` etc.) ends the table, because _visible_lines blanks it.
+_BLOCK_START = re.compile(
+    r"^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|`{3,}|~{3,}"
+    r"|(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+    r"|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$))")
+
+
+def _table_blocks(body, opens, continues=None):
+    """Runs of table lines in a section body. A run starts where `opens(lines, i)` holds
+    and continues over the following lines for which `continues(line)` holds -- by default
+    GFM: every line that does not start another block (gate finding SECURITY-3: a body
+    row without a pipe is still a row). A blank line or a line indented by four columns
+    or more (indented code) ends it."""
+    if continues is None:
+        def continues(line):
+            return not _BLOCK_START.match(line)
+    lines = body.split("\n")
+    tables, current = [], None
+    for i, line in enumerate(lines):
+        if not line.strip() or _indent(line) > 3:
+            current = None
+        elif current is not None and continues(line):
+            current.append(line)
+        elif opens(lines, i):
+            current = [line]
+            tables.append(current)
+        else:
+            current = None
+    return tables
+
+
+def _tables(body):
+    """Every GFM table in a section body, as lists of lines: a header line with a pipe
+    directly above a delimiter row with the same number of cells (leading pipes or not).
+    A pipe-prefixed line without that delimiter row is paragraph text, not a table."""
+    def opens(lines, i):
+        return (_has_pipe(lines[i]) and i + 1 < len(lines) and _is_delimiter_row(lines[i + 1])
+                and len(_cells(lines[i])) == len(_cells(lines[i + 1])))
+    return _table_blocks(body, opens)
+
+
+def _table_candidates(body):
+    """Pipe-prefixed runs, for the diagnosis only: when a section holds no real table,
+    a lone candidate is checked as the plan table so the refusal names what it lacks
+    (header, delimiter row). It never makes a plan acceptable."""
+    return _table_blocks(body, lambda lines, i: lines[i].strip().startswith("|"), _has_pipe)
+
+
+def plan_table(plan_text):
+    """Parse the plan's `## Network surface and attack classes` table.
+
+    Returns (rows, reasons): rows maps class number -> applies (`yes`/`no`); reasons
+    names every formal defect. Exactly one heading, exactly one table under it, ten
+    rows AC1..AC10 once each, `applies?` exactly yes/no, a non-empty reason column."""
+    reasons, rows = [], {}
+    sections = _section(plan_text, _TABLE_HEADING)
+    if len(sections) != 1:
+        return rows, [f"plan: expected exactly one '## Network surface and attack classes' "
+                      f"section, found {len(sections)}"]
+    tables = _tables(sections[0])
+    if not tables:
+        # No header+delimiter pair: diagnose a lone pipe-prefixed run. It fails the
+        # header or delimiter check below, because a real table would have been found.
+        candidates = _table_candidates(sections[0])
+        if len(candidates) == 1:
+            tables = candidates
+    if len(tables) != 1:
+        return rows, [f"plan: expected exactly one table under the network-surface heading, "
+                      f"found {len(tables)}"]
+    table = tables[0]
+    header = [c.lower() for c in _cells(table[0])]
+    if tuple(header) != _TABLE_COLUMNS:
+        return rows, ["plan: the network-surface table has no header row '| "
+                      + " | ".join(_TABLE_COLUMNS) + " |'"]
+    if len(table) < 2 or len(_cells(table[1])) != len(_TABLE_COLUMNS) or \
+            not all(_DELIMITER_CELL.match(c) for c in _cells(table[1])):
+        return rows, ["plan: the network-surface table header has no delimiter row "
+                      "'|---|---|---|---|' directly below it"]
+    for line in table[2:]:
+        cells = _cells(line)
+        m = re.match(r"^AC([1-9]|10)$", cells[0]) if cells else None
+        if not m:
+            reasons.append(f"plan: unexpected table row {_ascii(cells[0] if cells else line, 40)!r}")
+            continue
+        n = int(m.group(1))
+        if not 1 <= n <= AC_COUNT:
+            reasons.append(f"plan: unknown class AC{n} in the table")
+            continue
+        if n in rows:
+            reasons.append(f"plan: AC{n} appears twice in the table")
+            continue
+        if len(cells) != len(_TABLE_COLUMNS):
+            reasons.append(f"plan: AC{n} row has {len(cells)} columns, expected 4")
+            rows[n] = "bad"
+            continue
+        applies = cells[1]
+        if applies not in ("yes", "no"):
+            reasons.append(f"plan: AC{n} applies? is {_ascii(applies, 20)!r}, expected yes or no")
+            rows[n] = "bad"
+            continue
+        if cells[2] in ("", "-", "\u2013", "\u2014"):
+            reasons.append(f"plan: AC{n} has no 'where / why not' entry")
+        rows[n] = applies
+    missing = [n for n in range(1, AC_COUNT + 1) if n not in rows]
+    if missing:
+        reasons.append("plan: table rows missing for " + ", ".join(f"AC{n}" for n in missing))
+    return rows, reasons
+
+
+def verification_tests(plan_text):
+    """Class numbers that own a list item in `## Verification` beginning with `[AC<n>]`
+    and carrying at least AC_TEST_MIN characters of text after the tag. An item runs over
+    its INDENTED continuation lines only; unindented prose below it is not part of it.
+
+    A marker counts only where Markdown makes it a list item: indented at most three
+    columns beyond the content column of the open list (outside a list: beyond column
+    0). Deeper lines are indented code -- an example, not a test. The tag is canonical:
+    `[AC8]`, never `[AC08]`."""
+    owned = set()
+    for body in _section(plan_text, _VERIFICATION_HEADING):
+        items, current, base = [], None, None
+        for line in body.split("\n"):
+            ex = line.expandtabs(4)
+            m = _LIST_ITEM.match(ex)
+            if m and len(m.group(1)) <= (base or 0) + 3:
+                spaces = len(m.group(3))
+                base = len(m.group(1)) + len(m.group(2)) + (spaces if spaces <= 4 else 1)
+                current = [m.group(4)]
+                items.append(current)
+            elif not ex.strip():
+                current = None  # a blank line ends the item's text, not the list
+            elif ex[:1] == " ":
+                if current is not None:
+                    current.append(ex.strip())
+            else:
+                current, base = None, None  # unindented prose closes the list
+        for item in items:
+            text = " ".join(item)
+            t = re.match(r"^\[AC([1-9]|10)\]\s*(.*)$", text)
+            if t and len(t.group(2).strip()) >= AC_TEST_MIN:
+                owned.add(int(t.group(1)))
+    return owned
+
+
+def attack_class_coverage(answer, mode, plan_text=None):
+    """Check the closing block of one reviewer answer (plan T29a, B.5).
+
+    `mode` is "exposure" or "plan"; plan mode requires `plan_text` (the bytes the
+    prompt was built from). Returns a Coverage; never raises on hostile input."""
+    reasons = []
+    if mode not in ("exposure", "plan"):
+        return Coverage(False, [f"unknown mode {_ascii(mode, 20)!r}"], "NONE", [])
+    if not isinstance(answer, str):
+        return Coverage(False, ["answer is not text"], "NONE", [])
+    verdict_name = "EXPOSURE" if mode == "exposure" else "VERDICT"
+    allowed = ("SAFE", "UNSAFE") if mode == "exposure" else ("APPROVED", "REVISE")
+    answer = _nl(answer)  # one convention for the block, the heads and the verdict
+    lines = [ln.rstrip() for ln in answer.split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    heads = finding_heads(answer)
+
+    # Exactly one verdict line in the whole answer, and it is the last line. Uniqueness is
+    # counted over the reasoning regions (the same boundaries as the heads and the
+    # adapter's raw count): `<think>VERDICT: REVISE</think>` is a verdict line here too
+    # (gate recheck-1 SECURITY-1). The closing verdict must still own the last PHYSICAL line.
+    vrx = _verdict_re(verdict_name)
+    any_rx = re.compile(rf"^{_VERDICT_DECOR}{verdict_name}:", re.IGNORECASE)
+    verdict_idx = [i for i, ln in enumerate(lines) if any_rx.match(ln.strip())]
+    region_count = _verdict_line_count(answer, mode)
+    result = "NONE"
+    if region_count != 1:
+        reasons.append(f"expected exactly one {verdict_name}: line, found {region_count}")
+    elif len(verdict_idx) != 1:
+        reasons.append(f"the {verdict_name}: line does not stand on a line of its own")
+    elif verdict_idx[0] != len(lines) - 1:
+        reasons.append(f"the {verdict_name}: line is not the last line")
+    elif not vrx.match(lines[-1].strip()):
+        reasons.append(f"the {verdict_name}: line is not exactly '{verdict_name}: <VALUE>' "
+                       f"in capitals")
+    else:
+        value = vrx.match(lines[-1].strip()).group(1).upper()
+        if value in allowed:
+            result = value
+        else:
+            reasons.append(f"{verdict_name}: value {_ascii(value, 20)!r} is not allowed")
+
+    # Duplicate finding ids, wherever they stand.
+    seen, dup = set(), set()
+    for fid, _sev in heads:
+        (dup if fid in seen else seen).add(fid)
+    if dup:
+        reasons.append("duplicate finding id(s): " + ", ".join(sorted(dup)))
+    head_sev = dict(heads)
+
+    # The block: contiguous lines directly above the verdict line.
+    end = len(lines) - 1 if lines else 0
+    checked_line = None
+    if mode == "exposure":
+        checked_line = _checked_line(lines[end - 1].strip()) if end >= 1 else None
+        if checked_line is not None:
+            end -= 1
+        else:
+            reasons.append("the 'Checked: <items>, n/a: <items>' line (both fields) is missing "
+                           "directly above the verdict")
+    statuses = {}
+    short_form = None
+    if mode == "plan" and end >= 1 and _AC_SHORT.match(lines[end - 1].strip()):
+        short_form = _AC_SHORT.match(lines[end - 1].strip()).group(1)
+        if not _evidence_ok(short_form):
+            reasons.append("AC1-AC10: n/a carries no reason of at least 12 characters")
+        if end >= 2 and _AC_ROW.match(lines[end - 2].strip()):
+            reasons.append("an extra class line stands above 'AC1-AC10: n/a'")
+    else:
+        start = end - AC_COUNT
+        block = lines[start:end] if start >= 0 else []
+        if len(block) != AC_COUNT or any(not ln.strip() for ln in block):
+            reasons.append("the AC1..AC10 block is missing or not directly above the closing lines")
+        else:
+            if start >= 1 and _AC_ROW.match(lines[start - 1].strip()):
+                reasons.append("an extra class line stands directly above the AC1..AC10 block")
+            for pos, line in enumerate(block, 1):
+                parsed = _ac_line(line.strip())
+                if not parsed:
+                    reasons.append(f"line {pos} of the block is not 'AC<n>: <status> - <evidence>'")
+                    continue
+                n, status, evidence = parsed
+                if n != pos:
+                    reasons.append(f"AC{n} stands at position {pos} (missing, doubled or out of order)")
+                    continue
+                sm = _AC_STATUS.match(status)
+                if not sm or (sm.group(1) == "gap" and mode != "plan"):
+                    reasons.append(f"AC{n}: status {_ascii(status, 30)!r} is not allowed")
+                    continue
+                if not _evidence_ok(evidence):
+                    reasons.append(f"AC{n}: evidence too short or empty")
+                kind = sm.group(1) or "finding"
+                statuses[n] = kind
+                if kind == "finding":
+                    for fid in re.findall(r"F\d+", sm.group(2)):
+                        if fid not in head_sev:
+                            reasons.append(f"AC{n}: finding {fid} has no head '{fid} [SEVERITY]'")
+                        elif mode == "exposure" and result == "SAFE" and \
+                                head_sev[fid] in ("CRITICAL", "HIGH"):
+                            reasons.append(f"AC{n}: EXPOSURE: SAFE with a {head_sev[fid]} finding {fid}")
+
+    if mode == "exposure":
+        if result == "SAFE" and any(sev in ("CRITICAL", "HIGH") for _f, sev in heads):
+            reasons.append("EXPOSURE: SAFE together with a CRITICAL/HIGH finding head")
+        if result == "SAFE" and not heads and checked_line is not None:
+            if _alnum(checked_line[0]).lower() in ("", "none"):
+                reasons.append("EXPOSURE: SAFE with no finding and an empty Checked: list")
+    else:
+        if plan_text is None:
+            reasons.append("plan mode requires the plan text the prompt was built from")
+        else:
+            rows, table_reasons = plan_table(plan_text)
+            reasons.extend(table_reasons)
+            tests = verification_tests(plan_text)
+            yes = sorted(n for n, a in rows.items() if a == "yes")
+            if short_form is not None and yes:
+                reasons.append("AC1-AC10: n/a used although the plan marks "
+                               + ", ".join(f"AC{n}" for n in yes) + " as yes")
+            for n in yes:
+                if statuses.get(n) == "n/a":
+                    reasons.append(f"AC{n}: n/a although the plan marks it yes")
+                if n not in tests:
+                    reasons.append(f"AC{n} is yes but '## Verification' has no item starting "
+                                   f"with [AC{n}] (at least {AC_TEST_MIN} characters)")
+        if result == "APPROVED":
+            if "gap" in statuses.values():
+                reasons.append("VERDICT: APPROVED together with a gap")
+            if heads:
+                reasons.append("VERDICT: APPROVED together with finding head(s): "
+                               + ", ".join(f for f, _s in heads[:5]))
+    return Coverage(not reasons, reasons, result, heads)
+
+
+# One fixed table per mode, shared by attack_classes.py (CLI and skills) and the
+# adapter's own attack-class modes: (decision, exit code). Plan T29a, B.6.
+DECISIONS = ("accept", "revise", "rerun", "unsafe", "no-review")
+
+
+def coverage_decision(mode, coverage, answer, attempt=1):
+    """(DECISION, checker exit) for one checked answer -- the table of plan B.6.
+
+    exposure: any UNSAFE signal -> unsafe on every attempt, ahead of every other rule
+    (exit 0 when complete, else 1); otherwise complete and SAFE -> accept, and an
+    incomplete block WITHOUT an UNSAFE signal -> rerun on attempt 1, no-review on
+    attempt 2 (exit 1).
+    plan: complete -> accept/revise by the verdict (exit 0); incomplete -> revise (1)."""
+    exit_code = 0 if coverage.complete else 1
+    if mode == "exposure":
+        if unsafe_signal(answer):
+            return "unsafe", exit_code
+        if coverage.complete and coverage.result == "SAFE":
+            return "accept", 0
+        if coverage.complete:
+            return "no-review", 1  # unreachable by construction; fail closed anyway
+        return ("rerun" if attempt <= 1 else "no-review"), 1
+    if mode == "plan":
+        if coverage.complete and coverage.result == "APPROVED":
+            return "accept", 0
+        if coverage.complete:
+            return "revise", 0
+        return "revise", 1
+    return "no-review", 2
 
 
 def load_dotenv(path=".env"):
@@ -620,14 +1219,6 @@ def preflight(p):
     return True, "reachable + auth ok (no balance API — exhaustion only shows on use)"
 
 
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 # Files whose contents must never be inlined into a prompt bound for a remote
 # model, whatever the caller asked for. --plan / --log / --system-file had no
 # restriction at all: `.env`, a key file or unredacted scanner output could be
@@ -667,55 +1258,211 @@ def _confined_roots():
     return roots
 
 
-def read_confined(path, label):
-    """Read a file the review will send onward -- or refuse, with the reason.
+class InputRefused(SystemExit):
+    """read_confined_bytes refused or could not read an input; the message is the reason.
+
+    A SystemExit, so an in-process caller that does not handle it still stops (legacy
+    adapter modes, stage-plan's own `STAGE: refused`). The attack-class CLI catches it at
+    its boundary and keeps the documented contract: exit 2, `DECISION: no-review` on
+    stdout, the reason on stderr (gate recheck-1 QUALITY-1)."""
+
+
+def read_confined_bytes(path, label):
+    """Read a file the review will send onward -- or refuse (InputRefused), with the reason.
 
     Three refusals, in the order that gives the most useful message:
 
     1. outside the roots _confined_roots() allows -- the repo, `<repo>/.claudex-tmp/`
        and an explicitly named CLAUDEX_SCRATCH_DIR. NOT the OS temp dir, which this
        docstring claimed until CodeRabbit read it against the code (2026-08-30);
-    2. a name that reads as a credential store;
-    3. larger than MAX_INPUT_BYTES.
+    2. a name that reads as a credential store -- the requested spelling, and on Windows
+       again the canonical name of the open handle (an 8.3 alias is no way around it);
+    3. larger than MAX_INPUT_BYTES;
+    4. not a regular file, reached through a link below its root, or not the same file
+       on the open handle as at the check (R2 finding 8: a swap between check and open,
+       a FIFO that would block) -- see _open_confined().
 
     The size cap is not politeness -- an oversized input is read whole into memory
     and then paid for at every provider in the chain.
+
+    Only the ROOT is canonicalized (R3 finding 6). The requested path is normalized
+    lexically, never resolved; its root is the SHORTEST ancestor whose real path is an
+    allowed root (a link above the root -- macOS /tmp, a mapped drive -- still works),
+    and every component below it is walked without following links. A link already
+    present below the root is refused, even one whose target is allowed as well.
     """
-    resolved = Path(os.path.realpath(os.path.expanduser(str(path))))
+    requested = Path(os.path.abspath(os.path.expanduser(str(path))))
     roots = _confined_roots()
-    if not any(_is_within(resolved, root) for root in roots):
+    root, parts = _confined_root_of(requested, roots)
+    resolved = requested  # the name shown in messages: as asked, not as resolved
+    if root is None:
         listed = ", ".join(str(r) for r in roots)
-        raise SystemExit(
+        raise InputRefused(
             f"{label}: {resolved} is outside the allowed roots ({listed}).\n"
             f"  This file would be inlined into a prompt and sent to a remote model, "
             f"so it has to come from the work, not from anywhere on disk.\n"
             f"  Stage it in the repo, in <repo>/.claudex-tmp/, or in the directory "
             f"named by CLAUDEX_SCRATCH_DIR.")
     if any(SECRET_NAME_RE.search(part) for part in (resolved.name, resolved.stem)):
-        raise SystemExit(
+        raise InputRefused(
             f"{label}: refusing to inline {resolved.name} — that name reads as a "
             f"credential file, and this content goes to a remote model.")
+    if not parts:
+        raise InputRefused(f"{label}: {resolved} is not a regular file; refusing.")
+    fd, st = _open_confined(root, parts, label, resolved)
     try:
-        size = resolved.stat().st_size
+        # Identity and type on the OPEN handle: the file that was checked is the file
+        # that is read -- a swap between check and open, or a FIFO, ends here.
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev):
+            raise InputRefused(f"{label}: {resolved} changed between the check and the read; "
+                             "refusing.")
+        # The credential rule again, on the name the OPEN handle carries: on Windows an
+        # 8.3 alias (CREDEN~1.JSO) opens `credentials.json` while the requested spelling
+        # passes the check above (gate finding SECURITY-2). Checked before any byte is read.
+        final = _handle_name(fd)
+        if final is not None:
+            leaf = PureWindowsPath(final)
+            if any(SECRET_NAME_RE.search(part) for part in (leaf.name, leaf.stem)):
+                raise InputRefused(
+                    f"{label}: refusing to inline {resolved.name} -- it opens {_ascii(leaf.name)}, "
+                    f"a name that reads as a credential file, and this content goes to a "
+                    f"remote model.")
+        chunks, total = [], 0
+        while total <= MAX_INPUT_BYTES:
+            block = os.read(fd, min(65536, MAX_INPUT_BYTES + 1 - total))
+            if not block:
+                break
+            chunks.append(block)
+            total += len(block)
     except OSError as exc:
-        raise SystemExit(f"{label}: cannot read {resolved}: {exc}") from exc
-    if size > MAX_INPUT_BYTES:
-        raise SystemExit(
-            f"{label}: {resolved} is {size} bytes, over the {MAX_INPUT_BYTES}-byte "
-            f"ceiling. Trim it — every provider in the chain would be billed for it.")
-    return read_text(resolved)
+        raise InputRefused(f"{label}: cannot read {resolved}: {exc}") from exc
+    finally:
+        os.close(fd)
+    if total > MAX_INPUT_BYTES:
+        raise InputRefused(f"{label}: {resolved} grew past the {MAX_INPUT_BYTES}-byte ceiling "
+                         "while it was read; refusing.")
+    return b"".join(chunks)
 
 
-def _is_within(child, root):
+def _handle_name(fd):
+    """Windows: the canonical path of the open file (GetFinalPathNameByHandleW,
+    normalized -- long names, never an 8.3 alias). None on other systems, which have no
+    second spelling of a file name. A failing call raises OSError: the caller refuses."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_name = kernel32.GetFinalPathNameByHandleW
+    get_name.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_name.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(fd)
+    size = 512
+    for _ in range(4):
+        buf = ctypes.create_unicode_buffer(size)
+        n = get_name(handle, buf, size, 0)  # 0 = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+        if n == 0:
+            raise OSError(ctypes.get_last_error(), "GetFinalPathNameByHandleW failed")
+        if n < size:
+            return buf.value
+        size = n + 1
+    raise OSError("GetFinalPathNameByHandleW: name keeps growing")
+
+
+def _confined_root_of(requested, roots):
+    """(root, parts) for a lexically normalized absolute path, or (None, ()).
+
+    The ancestors are tried from the filesystem anchor down; the first whose real path
+    equals an allowed root is the root, and `parts` are the requested components below
+    it, unresolved. Shortest first, so a link below a root that points back at an
+    allowed root cannot itself become the root and be followed. The path itself is
+    tried last: a path that IS a root yields empty parts (not a regular file)."""
+    def key(p):
+        return os.path.normcase(os.path.normpath(str(p)))
+    allowed = {key(r): Path(r) for r in roots}
+    chain = list(reversed(requested.parents)) + [requested]
+    for ancestor in chain:
+        try:
+            real = os.path.realpath(str(ancestor))
+        except (OSError, ValueError):
+            continue
+        root = allowed.get(key(real))
+        if root is not None:
+            return root, requested.relative_to(ancestor).parts
+    return None, ()
+
+
+# Test seam: called between the last check and the open (R2 finding 8). None in use.
+_AFTER_CONFINED_CHECK = None
+_CONFINED_READ_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0))
+
+
+def _open_confined(root, parts, label, shown):
+    """(fd, stat) of root/parts, opened without following any link BELOW the root.
+
+    POSIX: the root is opened once and every directory below it relative to the handle
+    before, O_NOFOLLOW|O_DIRECTORY; the leaf is stat-ed through that handle (no follow),
+    must be a regular file within the size cap, and is opened O_NOFOLLOW|O_NONBLOCK -- a
+    FIFO can neither pass nor block. Swapping a component after the check cannot
+    redirect the read. Windows has no dir_fd: lstat per component, reparse points
+    refused, path-based open; the caller's fstat identity check catches a swapped leaf
+    (the R5-1 residual hunt_io.py documents for a swapped directory applies)."""
+    def refuse(why):
+        raise InputRefused(f"{label}: {shown} {why}; refusing.")
+
+    def check_leaf(st):
+        if _is_link_or_reparse(st):
+            refuse("is a link or reparse point")
+        if not stat.S_ISREG(st.st_mode):
+            refuse("is not a regular file")
+        if st.st_size > MAX_INPUT_BYTES:
+            raise InputRefused(
+                f"{label}: {shown} is {st.st_size} bytes, over the {MAX_INPUT_BYTES}-byte "
+                f"ceiling. Trim it — every provider in the chain would be billed for it.")
+
+    anchored = (os.name != "nt" and hasattr(os, "O_DIRECTORY")
+                and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd)
     try:
-        return os.path.commonpath([str(child), str(root)]) == str(root)
-    except ValueError:
-        return False
+        if anchored:
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            dfd = os.open(str(root), dir_flags)
+            try:
+                for part in parts[:-1]:
+                    nxt = os.open(part, dir_flags, dir_fd=dfd)
+                    os.close(dfd)
+                    dfd = nxt
+                st = os.stat(parts[-1], dir_fd=dfd, follow_symlinks=False)
+                check_leaf(st)
+                if _AFTER_CONFINED_CHECK:
+                    _AFTER_CONFINED_CHECK()
+                return os.open(parts[-1], _CONFINED_READ_FLAGS, dir_fd=dfd), st
+            finally:
+                os.close(dfd)
+        current = Path(root)
+        for part in parts[:-1]:
+            current = current / part
+            st = os.lstat(current)
+            if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                refuse(f"has a link, reparse point or non-directory at {part!r}")
+        st = os.lstat(current / parts[-1])
+        check_leaf(st)
+        if _AFTER_CONFINED_CHECK:
+            _AFTER_CONFINED_CHECK()
+        return os.open(current / parts[-1], _CONFINED_READ_FLAGS), st
+    except OSError as exc:
+        raise InputRefused(f"{label}: cannot read {shown}: {exc}") from exc
 
 
-def read_text(path):
-    with open(path, encoding="utf-8-sig", errors="replace") as fh:
-        return fh.read()
+def read_confined(path, label):
+    """read_confined_bytes, decoded (UTF-8, BOM tolerated, undecodable bytes replaced)."""
+    return decode_text(read_confined_bytes(path, label))
+
+
+def decode_text(data):
+    return data.decode("utf-8-sig", errors="replace")
 
 
 def strip_thinking(text):
@@ -731,8 +1478,9 @@ FINDING_RE = re.compile(r"^[ \t]*\d{1,2}[.)]\s+(\S.*?)(?=\n[ \t]*\d{1,2}[.)]\s+\
 MIN_FINDING_CHARS = 40
 
 
-def count_findings(text):
-    """Count numbered findings with enough substance to be one.
+def count_findings(text, heads=False):
+    """Count findings: `F<n> [SEVERITY]` heads in the attack-class modes (`heads=True`),
+    otherwise numbered findings with enough substance to be one (legacy grammar).
 
     Each entry runs to the NEXT numbered line, not to its own line ending. Real
     findings are multi-line -- an anchor, then the failure, then the fix -- and
@@ -745,6 +1493,8 @@ def count_findings(text):
     Numbers are not de-duplicated: multi-section reports restart numbering per
     section, so `1.` may legitimately appear several times.
     """
+    if heads:
+        return len(finding_heads(text))
     return sum(1 for body in FINDING_RE.findall(text) if len(body.strip()) >= MIN_FINDING_CHARS)
 
 
@@ -756,14 +1506,18 @@ class ProviderError(Exception):
         self.terminal = terminal
 
 
-def run_review(p, args, plan_hash, user_content):
-    """One review call against one provider. Returns (exit_code, verdict_line).
+def run_review(p, args, plan_hash, user_content, plan_text=None):
+    """One review call against one provider. Returns the exit code.
 
-    Raises ProviderError on transport/HTTP failure so a chain can move on.
+    Raises ProviderError on transport/HTTP failure so a chain can move on. In the
+    attack-class modes the effective DECISION is stored on `args.decision` and goes
+    into the same log entry as the report.
     """
-    system_prompt = (
-        read_confined(args.system_file, "--system-file") if args.system_file else SYSTEM_PROMPT
-    )
+    ac_mode = getattr(args, "attack_classes", None)
+    if args.system_file:
+        system_prompt = read_confined(args.system_file, "--system-file")
+    else:
+        system_prompt = AC_PLAN_SYSTEM_PROMPT if ac_mode == "plan" else SYSTEM_PROMPT
     payload = json.dumps({
         "model": p["model"],
         "messages": [
@@ -798,15 +1552,34 @@ def run_review(p, args, plan_hash, user_content):
         raise ProviderError(f"endpoint unreachable or bad reply ({exc})",
                             terminal=False) from exc
 
-    try:
-        msg = body["choices"][0]["message"]
-    except (KeyError, IndexError):
-        raise ProviderError(f"unexpected response shape: {json.dumps(body)[:300]}",
-                            terminal=True) from None
-    critique = strip_thinking(msg.get("content") or "")
-    if not critique and msg.get("reasoning_content"):
-        critique = strip_thinking(msg["reasoning_content"])
-    finish = body["choices"][0].get("finish_reason")
+    # The envelope's shape is checked BEFORE any field access (R2 finding 6): a list, a
+    # string or a number where an object belongs is a provider error the chain can
+    # record and move past -- not a TypeError that skips the log.
+    choices = body.get("choices") if isinstance(body, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    if not isinstance(choice, dict) or "message" not in choice:
+        raise ProviderError(f"unexpected response shape: {_ascii(json.dumps(body), 300)}",
+                            terminal=True)
+    msg = choice["message"]
+    # A message that is no object, or a content/reasoning field that is no text, is an
+    # answer that was received: it is recorded below as uncheckable, never dropped by a
+    # crash and never retried at the next provider.
+    if isinstance(msg, dict):
+        content, reasoning = msg.get("content"), msg.get("reasoning_content")
+        non_text = any(v is not None and not isinstance(v, str) for v in (content, reasoning))
+    else:
+        content, reasoning, non_text = None, None, True
+    content = content if isinstance(content, str) else ""
+    reasoning = reasoning if isinstance(reasoning, str) else ""
+    critique = strip_thinking(content)
+    # The answer is `content`. Only when a provider puts NOTHING there is the separate
+    # reasoning field read as the answer (some local servers route the whole reply into
+    # it). Either way the verdict check below also sees everything that was sent.
+    answer_from_reasoning = not critique and bool(reasoning)
+    if answer_from_reasoning:
+        critique = strip_thinking(reasoning)
+    raw_answer = content + "\n" + reasoning  # what the model sent, <think> included
+    finish = choice.get("finish_reason")
     if finish == "length":
         # Seen in practice: a dense local model re-listed the inlined diff with
         # line numbers and ran out of output budget before any verdict line.
@@ -818,10 +1591,31 @@ def run_review(p, args, plan_hash, user_content):
     # Validate FIRST, write SECOND — the output file carries the verdict status
     # in its header, so a reader who ignores the exit code cannot mistake an
     # invalid review for a recorded round.
-    code, status = validate(critique, args, p)
+    decision = None
+    if ac_mode and non_text:
+        code, status, decision = (EXIT_AC_INCOMPLETE,
+                                  "INVALID: the provider answered with non-text content", "no-review")
+        # Uncheckable is not unheard: a HIGH head or EXPOSURE: UNSAFE in the text that
+        # DID arrive still decides (R2 finding 6).
+        if ac_mode == "exposure" and unsafe_signal(raw_answer):
+            decision = "unsafe"
+            status += " | UNSAFE signal in the text that arrived"
+        args.decision = decision
+    elif ac_mode:
+        code, status, decision = validate_attack_classes(
+            critique, ac_mode, plan_text, getattr(args, "attempt", 1), raw=raw_answer)
+        if answer_from_reasoning:
+            status += " | answer taken from the reasoning field (content was empty)"
+        # The unsafe signal is read from everything the model sent (a HIGH head or an
+        # EXPOSURE: UNSAFE that strip_thinking() removed still decides) INSIDE
+        # validate_attack_classes, so exit, status and decision agree (R3 finding 1).
+        args.decision = decision
+    else:
+        code, status = validate(critique, args, p)
     header = (f"# Reviewer: {p['model']} via {p['name']} (fallback — not the primary reviewer)\n"
               f"# Round: {args.round_no} | Plan SHA256: {plan_hash}\n"
-              f"# Status: {status}\n\n")
+              f"# Status: {status}\n"
+              + (f"# Effective decision: {decision}\n" if decision else "") + "\n")
     output = header + critique + "\n"
     if args.out:
         try:
@@ -832,15 +1626,26 @@ def run_review(p, args, plan_hash, user_content):
         print(f"Review written: {args.out}")
     else:
         print(output)
-    print(f"{status} | findings: {count_findings(critique)} | plan-sha256: {plan_hash} "
-          f"| reviewer: {p['name']}")
+    print(f"{status} | findings: {count_findings(critique, heads=bool(ac_mode))} "
+          f"| plan-sha256: {plan_hash} | reviewer: {p['name']}")
     # FALLBACK.md: "Every fallback round is recorded as: ## Round <n> — <model>
     # (via <reviewer>, fallback — plan-text only, no repo access)". Both halves of
     # that rule were broken: the log was optional, and the heading dropped the
     # limitation the rule exists to put in front of the reader (audit 2026-08-30).
     label = FALLBACK_LABEL if code == 0 else f"{FALLBACK_LABEL}, INVALID ATTEMPT, does not count as a round"
     entry = (f"\n## Round {args.round_no} — {p['model']} (via {p['name']}, {label})\n\n"
-             f"_Status: {status} · plan SHA256 {plan_hash}_\n\n{critique}\n")
+             f"_Status: {status} · plan SHA256 {plan_hash}_\n\n")
+    if decision:
+        # One entry per attempt: the report AND the decision that counts, written
+        # together under the lock -- the skill appends nothing (plan T29a, B.7).
+        # The decision is metadata ABOVE the report, and every report line is quoted
+        # with `> `, split by every line break str.splitlines() knows: no line of the
+        # model's text can begin like `effective decision:` or `## Round` (R2 finding 7).
+        quoted = "\n".join(("> " + ln) if ln else ">" for ln in critique.splitlines())
+        entry += (f"effective decision: {decision}\n\n"
+                  f"Report (quoted verbatim, not metadata):\n\n{quoted}\n")
+    else:
+        entry += f"{critique}\n"
     try:
         with _open_append(args.append_log) as fh:
             fh.write(entry)
@@ -1109,12 +1914,18 @@ def _acquire_locks(paths):
     return taken
 
 
-def validate(critique, args, p):
+def validate(critique, args, p, plan_text=None):
     """Apply the verdict grammar and the rubber-stamp gate.
 
-    Returns (exit_code, status_line): 0 with the verdict summary, or 3 with an
-    'INVALID: …' reason. Markdown decoration around a verdict line is
-    tolerated (**VERDICT: X**, etc.).
+    Returns (exit_code, status_line). Legacy modes (VERDICT or --require-verdicts):
+    0 with the verdict summary, or 3 with an 'INVALID: ...' reason. Attack-class modes
+    (`args.attack_classes` = plan|exposure): the coverage check of
+    validate_attack_classes() instead of the finding minimum -- 0 when the AC1..AC10
+    block is complete, EXIT_AC_INCOMPLETE (5) when the answer was received but the block
+    is incomplete or uncheckable; plan mode needs `plan_text`, the text the prompt was
+    built from. The effective decision of those modes is not returned here: run_review()
+    logs it and main() prints it as the one stdout line `DECISION: <value>`. Markdown
+    decoration around a verdict line is tolerated (**VERDICT: X**, etc.).
 
     The verdict must be the LAST non-blank line, which is what the system prompt
     asks for ("End your reply with EXACTLY one line"). The parser used to accept
@@ -1123,6 +1934,11 @@ def validate(critique, args, p):
     rather than a boundary (audit 2026-08-30). With several named verdicts the
     requirement is that they occupy the closing lines, in any order.
     """
+    ac_mode = getattr(args, "attack_classes", None)
+    if ac_mode:
+        code, status, _decision = validate_attack_classes(
+            critique, ac_mode, plan_text, getattr(args, "attempt", 1))
+        return code, status
     DECOR = r"[\s*_`>#-]*"
     lines = [line for line in critique.splitlines() if line.strip()]
     # As many closing lines as there are verdicts to find, plus nothing else.
@@ -1167,8 +1983,142 @@ def validate(critique, args, p):
     return 0, f"VERDICT: {verdict}"
 
 
+# Exit code of a received plan or exposure answer whose attack-class block is incomplete
+# (plan T29a, B.7). Exit 2 and 3 keep their documented meaning.
+EXIT_AC_INCOMPLETE = 5
+
+
+def _verdict_line_count(text, mode):
+    """How many lines of `text` read as a verdict line of `mode` -- the same loose,
+    case-insensitive match attack_class_coverage() counts with."""
+    name = "EXPOSURE" if mode == "exposure" else "VERDICT"
+    any_rx = re.compile(rf"^{_VERDICT_DECOR}{name}:", re.IGNORECASE)
+    return sum(1 for ln in _regions(text).split("\n") if any_rx.match(ln.strip()))
+
+
+def checked_coverage(answer, mode, plan_text=None, raw=None):
+    """attack_class_coverage() plus the two contradiction rules -- the ONE coverage check
+    behind both the native checker (attack_classes.py check) and the fallback adapter, so
+    the two cannot disagree on the same answer (gate finding DOD-1).
+
+    `raw` (adapter only) is everything the provider sent: content with its `<think>` spans
+    AND the separate reasoning field. A second verdict line or a finding head there that
+    the visible answer does not carry makes the block incomplete (R2 finding 5, R3 finding
+    1); heads are matched as a multiset by (id, severity), in linear time.
+
+    Exposure: an UNSAFE signal (in `raw` if given, else in the answer) against a verdict
+    that is not `EXPOSURE: UNSAFE` is a contradiction -- incomplete, never COMPLETE. The
+    decision stays `unsafe` (coverage_decision reads the signal first); the checker exits
+    1 for it, the adapter EXIT_AC_INCOMPLETE."""
+    cov = attack_class_coverage(answer, mode, plan_text)
+    if mode not in ("exposure", "plan") or not isinstance(answer, str):
+        return cov
+    name = "EXPOSURE" if mode == "exposure" else "VERDICT"
+    sent = answer if raw is None else raw
+    extra, hidden = [], []
+    if raw is not None:
+        if _verdict_line_count(raw, mode) > 1:
+            extra.append(f"more than one {name}: line in what the provider sent (a <think> "
+                         f"span or the reasoning field carries another one)")
+        visible = collections.Counter(cov.heads)
+        for head in finding_heads(raw):
+            if visible[head] > 0:
+                visible[head] -= 1  # multiset: each visible head covers one raw copy
+            else:
+                hidden.append(head)
+        if hidden:
+            extra.append("finding head(s) in what the provider sent that the visible answer "
+                         "does not carry (a <think> span or the reasoning field): "
+                         + ", ".join(f"{f} [{s}]" for f, s in hidden[:5]))
+    if extra:
+        cov = Coverage(False, cov.reasons + extra, cov.result, cov.heads + hidden)
+    if mode == "exposure" and cov.complete and cov.result != "UNSAFE" and unsafe_signal(sent):
+        cov = Coverage(False, cov.reasons + [
+            f"an UNSAFE signal contradicts the verdict EXPOSURE: {cov.result}"],
+            cov.result, cov.heads)
+    return cov
+
+
+def validate_attack_classes(critique, mode, plan_text, attempt=1, raw=None):
+    """The attack-class modes: (exit_code, status_line, decision).
+
+    The same checker and the same decision table as attack_classes.py -- this IS the
+    plugin file, and both go through checked_coverage(), so there is no second check
+    that could disagree with the log. No minimum finding count here: a complete
+    SAFE/APPROVED without findings is valid. 0 = complete; EXIT_AC_INCOMPLETE = received
+    but incomplete (or uncheckable).
+
+    `raw` is everything the provider sent (see checked_coverage): an early verdict or a
+    head that strip_thinking() removed still counts, and the UNSAFE signal is read from
+    `raw`. Exit, status and decision all come from this one check, so the status can
+    never read `SAFE | COVERAGE: COMPLETE` beside an `unsafe` decision: an UNSAFE signal
+    against a visible SAFE verdict is incomplete, and the status shows `RESULT: UNSAFE`."""
+    name = "EXPOSURE" if mode == "exposure" else "VERDICT"
+    try:
+        cov = checked_coverage(critique, mode, plan_text, raw)
+        sent = critique if raw is None else raw
+        decision, _check_exit = coverage_decision(mode, cov, sent, attempt)
+        unsafe_hidden = (mode == "exposure" and raw is not None and unsafe_signal(raw)
+                         and not unsafe_signal(critique))
+    except Exception as exc:  # a checker that breaks is no review, never a pass
+        return EXIT_AC_INCOMPLETE, f"INVALID: attack-class check failed ({_ascii(exc)})", "no-review"
+    if cov.complete:
+        return 0, f"{name}: {cov.result} | COVERAGE: COMPLETE", decision
+    # Every reason: the next plan round carries each one forward as a finding (B.7).
+    why = "; ".join(_ascii(r) for r in cov.reasons)
+    shown = "UNSAFE" if decision == "unsafe" else cov.result
+    status = f"INVALID: attack-class block incomplete ({why}) | RESULT: {shown}"
+    if unsafe_hidden:
+        status += " | UNSAFE signal outside the visible answer"
+    return EXIT_AC_INCOMPLETE, status, decision
+
+
+class _UsageError(Exception):
+    """An argument error in the attack-class modes: it ends in `DECISION: no-review`."""
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse, except that in the attack-class modes a usage error is routed through
+    the one-line decision envelope instead of leaving stdout empty (R2 finding 14)."""
+
+    decision_envelope = False
+
+    def error(self, message):
+        if self.decision_envelope:
+            raise _UsageError(message)
+        super().error(message)
+
+
+def _asks_for_attack_classes(argv):
+    """True when the command line names --attack-classes or --attempt in any spelling
+    argparse accepts (`--x=v`, an unambiguous prefix such as `--att`). Decided BEFORE
+    parsing, so that a parse error in that mode still prints the decision line."""
+    for tok in argv:
+        if tok == "--":
+            break
+        opt = tok.split("=", 1)[0]
+        if opt.startswith("--at") and (
+                "--attack-classes".startswith(opt) or "--attempt".startswith(opt)):
+            return True
+    return False
+
+
+def _usage_no_review(ap, message):
+    """The attack-class usage error: diagnostics on stderr, ONE decision line on stdout."""
+    ap.print_usage(sys.stderr)
+    sys.stderr.write(f"{ap.prog}: error: {message}\n")
+    sys.stderr.flush()
+    try:
+        sys.stdout.reconfigure(newline="\n")
+    except (AttributeError, ValueError):
+        pass
+    sys.stdout.write("DECISION: no-review\n")
+    sys.stdout.flush()
+    return 2
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = _Parser(description=__doc__.splitlines()[0])
     ap.add_argument("--plan", help="plan file (inlined into the prompt)")
     ap.add_argument("--log", help="review log so far (inlined; replaces the "
                                   "resumed-session memory the primary reviewer had)")
@@ -1202,12 +2152,82 @@ def main():
                     default=int(os.environ.get("CLAUDEX_FALLBACK_MIN_FINDINGS", "3")),
                     help="round 1: an APPROVED with fewer numbered findings is "
                          "treated as a rubber stamp (exit 3)")
+    ap.add_argument("--attack-classes", choices=("plan", "exposure"),
+                    help="attack-class mode (plan T29a): the reply must end in the AC1..AC10 "
+                         "block; checked by attack_class_coverage() instead of the minimum "
+                         "finding count. plan: the built-in prompt carries the plan questions; "
+                         "exposure: --system-file carries the exposure prompt. stdout is ONE "
+                         "line 'DECISION: <value>', everything else goes to stderr; exit 5 = "
+                         "received but the block is incomplete")
+    ap.add_argument("--attempt", type=int, default=1,
+                    help="attack-class modes: attempt number for the decision table "
+                         "(exposure: an UNSAFE signal is unsafe on every attempt; only "
+                         "without one is an incomplete block 1 -> rerun, 2 -> no-review)")
     ap.add_argument("--list", action="store_true", help="list configured reviewers and exit")
     ap.add_argument("--check", action="store_true",
                     help="preflight all configured reviewers (reachability/auth/"
                          "credits where the provider exposes them) and exit")
-    args = ap.parse_args()
+    ap.decision_envelope = _asks_for_attack_classes(sys.argv[1:])
+    try:
+        args = ap.parse_args()
+        if args.attack_classes:
+            ap.decision_envelope = True
+            if args.require_verdicts:
+                ap.error("--attack-classes replaces --require-verdicts; pass only one")
+            if args.attack_classes == "exposure" and not args.system_file:
+                ap.error("--attack-classes exposure needs --system-file (the exposure prompt)")
+            if args.attack_classes == "plan" and args.system_file:
+                ap.error("--attack-classes plan uses the built-in prompt; drop --system-file")
+            if args.list or args.check:
+                ap.error("--attack-classes is a review mode; not with --list/--check")
+            # Checked before any preflight or provider contact: the decision table
+            # knows attempts 1 and 2 only (R2 finding 14).
+            if args.attempt not in (1, 2):
+                ap.error(f"--attempt must be 1 or 2, not {args.attempt}")
+        else:
+            ap.decision_envelope = False
+    except _UsageError as exc:
+        return _usage_no_review(ap, str(exc))
+    if args.attack_classes:
+        return _main_attack_classes(args, ap)
+    return _main(args, ap)
 
+
+def _main_attack_classes(args, ap):
+    """The attack-class modes: stdout carries exactly one line, `DECISION: <value>`, as
+    the last action; every diagnostic -- provider errors included, whose HTTP bodies can
+    hold any text -- goes to stderr. Exit codes as _main, plus 5."""
+    real_stdout = sys.stdout
+    for stream in (sys.stderr,):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    args.decision = None
+    code = 2
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                code = _main(args, ap)
+            except _UsageError as exc:  # e.g. --plan or --append-log missing
+                ap.print_usage(sys.stderr)
+                sys.stderr.write(f"{ap.prog}: error: {exc}\n")
+                code = 2
+            except InputRefused as exc:  # plan, log or system file refused or unreadable
+                sys.stderr.write(f"ERROR: {_ascii(exc, 2000)}\n")
+                code = 2
+    finally:
+        decision = args.decision if code in (0, EXIT_AC_INCOMPLETE) and args.decision else "no-review"
+        try:
+            real_stdout.reconfigure(newline="\n")
+        except (AttributeError, ValueError):
+            pass
+        real_stdout.write(f"DECISION: {decision}\n")
+        real_stdout.flush()
+    return code
+
+
+def _main(args, ap):
     load_dotenv()
 
     if args.list or args.check:
@@ -1276,7 +2296,12 @@ def _review(args):
               "CLAUDEX_REVIEWER_<NAME>_* profile (see .env.example).")
         return 2
 
-    plan_hash = sha256_file(args.plan)
+    # ONE read of the plan: hash and prompt come from the same bytes (plan T29a, B.7).
+    # Hashing the path and reading it again were two reads, and a write between them
+    # made the stamped hash certify a text the reviewer never saw.
+    plan_bytes = read_confined_bytes(args.plan, "--plan")
+    plan_hash = hashlib.sha256(plan_bytes).hexdigest()
+    plan_text = decode_text(plan_bytes)  # reaches the check only as run_review's parameter
     # read_confined, not read_text: everything joined here is inlined into a
     # prompt bound for a remote model.
     user_parts = []
@@ -1289,7 +2314,7 @@ def _review(args):
     user_parts.append(
         f"Review round {args.round_no}. The plan under review "
         f"(SHA256 {plan_hash[:16]}):\n=== BEGIN PLAN ===\n"
-        + read_confined(args.plan, "--plan") + "\n=== END PLAN ===")
+        + plan_text + "\n=== END PLAN ===")
     user_content = "\n".join(user_parts)
 
     for name in candidates:
@@ -1320,7 +2345,7 @@ def _review(args):
         while attempts:
             attempts -= 1
             try:
-                return run_review(p, args, plan_hash, user_content)
+                return run_review(p, args, plan_hash, user_content, plan_text)
             except ProviderError as exc:
                 kind = "terminal" if exc.terminal else "transient"
                 print(f"{'CHAIN: ' if args.chain else 'ERROR: '}{name}: {exc} [{kind}]")

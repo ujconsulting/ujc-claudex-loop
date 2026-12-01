@@ -375,7 +375,20 @@ Prüfkatalog) und die Aussage, was genau schiefgeht, wenn es so bleibt.
 bestandene aussehen. Deshalb:
 
 - Eine Antwort zählt nur, wenn ihre letzte Zeile ein gültiges Urteil ist. Eine leere Antwort ist
-  ein Fehler, kein stilles „alles gut“.
+  ein Fehler, kein stilles „alles gut“. In den Angriffsklassen-Modi (`--attack-classes plan|exposure`)
+  genügt eine gültige letzte Zeile nicht: Der Abschlussblock `AC1`-`AC10` (bei Exposure zusätzlich
+  `Checked:`) und die gemeinsame Coverage-Prüfung (`COMPLETE`/`INCOMPLETE`) entscheiden. Der
+  Vertrag hängt vom Einstiegspunkt ab:
+  - **Nativer Check**, Plan-Runde `attack_classes.py check --mode plan --answer <file> --plan
+    <gesendete Kopie>`, Exposure `attack_classes.py check --mode exposure --answer <file>
+    --attempt 1|2`: gibt drei Zeilen aus, `COVERAGE:`, `RESULT:` und `DECISION:`, danach je Mangel eine `REASON:`-Zeile.
+    Exit 0 = vollständig, 1 = unvollständig, 2 = Aufruf- oder Eingabefehler (Lese- oder Formatfehler).
+  - **Fallback-Adapter** (`fallback_review.py --attack-classes plan|exposure`): stdout trägt
+    genau eine `DECISION:`-Zeile. Exit 0 = vollständig, 5 = Antwort erhalten, aber unvollständig
+    (kein Wechsel zum nächsten Anbieter), 2 = keine Prüfung (Profil, Preflight, Transport,
+    Aufruffehler, abgelehnte Eingabe). Exit 3 (ungültige Prüfung) gibt es nur in den Legacy-Modi.
+
+  Das Minimum von mindestens drei Befunden gilt nur für die Legacy-Modi (DoD, Docs).
 - Konnte der Prüfer keine einzige Datei lesen, meldet der Wrapper Exit 3: Die Runde ist ungültig,
   egal was in der Antwort steht. Das ist kein theoretischer Fall: Unter Windows lehnte Codex
   monatelang jeden Lesebefehl ab und schrieb trotzdem flüssige Gutachten, allein aus dem Prompt.

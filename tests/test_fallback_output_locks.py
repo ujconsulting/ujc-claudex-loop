@@ -65,7 +65,7 @@ class Base(unittest.TestCase):
         self.out = self.dir / "verdict.txt"
         self.log = self.dir / "LOG.md"
         saved = {n: getattr(fallback_review, n) for n in
-                 ("reviewer_names", "profile", "preflight", "_opener", "read_confined",
+                 ("reviewer_names", "profile", "preflight", "_opener", "read_confined", "read_confined_bytes",
                   "load_dotenv")}
         self.addCleanup(lambda: [setattr(fallback_review, k, v) for k, v in saved.items()])
         fallback_review.reviewer_names = lambda: ["t"]
@@ -73,6 +73,7 @@ class Base(unittest.TestCase):
         fallback_review.preflight = lambda p: (True, "ok")
         fallback_review._opener = lambda url: _Opener(REPLY)
         fallback_review.read_confined = lambda path, label: Path(path).read_text(encoding="utf-8")
+        fallback_review.read_confined_bytes = lambda path, label: Path(path).read_bytes()
         fallback_review.load_dotenv = lambda path=".env": None
 
     def run_main(self, out="default", log="default", extra=()):
@@ -735,6 +736,7 @@ DRIVER = textwrap.dedent('''
     f.preflight = lambda p: (True, "ok")
     f._opener = lambda url: O()
     f.read_confined = lambda p, l: Path(p).read_text(encoding="utf-8")
+    f.read_confined_bytes = lambda p, l: Path(p).read_bytes()
     f.load_dotenv = lambda path=".env": None
     sys.argv = ["fallback_review.py", "--plan", str(work / "plan.txt"),
                 "--append-log", str(work / ("log-" + tag + ".md")),
