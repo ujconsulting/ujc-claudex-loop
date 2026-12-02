@@ -383,7 +383,7 @@ prompt to a scratch file you control, and pass it with `--prompt-file`.
 
 The wrapper also pins the sandbox, confines the paths, silences MCP and files stderr in
 one call — `ROUND` is initialised here so the per-round filenames are actually distinct.
-Take `THREAD_ID` from the `THREAD_ID=` line the wrapper prints on stdout (`THREAD_ID=<id>`); the raw JSON event stream stays in the wrapper's stream file and never reaches you. Rounds 2..MAX run in a new shell, so carry that id over and set `THREAD_ID=<id>` there. The critique is in `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt`. Confirm success by the verdict file + a `THREAD_ID=` line; if neither appears, the run failed (auth/model) — stop and tell the user. stderr goes to a **file**, not `/dev/null`: it carries cosmetic MCP/auth noise, but it is also the ONLY place a quota or auth failure shows up — a 429 or 401 can present as exit 0 + valid `thread_id` + empty verdict file, and without the stderr file that is indistinguishable from a model that said nothing (see [FALLBACK.md](../../FALLBACK.md)).
+Take `THREAD_ID` from the `THREAD_ID=` line the wrapper prints on stdout (`THREAD_ID=<id>`); the raw JSON event stream stays in the wrapper's stream file and never reaches you. Rounds 2..MAX run in a new shell, so carry that id over and set `THREAD_ID=<id>` there. The same goes for model and effort: the new shell has no `MODEL` or `EFFORT` either, so set `MODEL=<model>` and `EFFORT=<effort>` there too -- in every later launch block, the cold-read included -- with the `model=` and `effort=` values of `claudex_roles.py --spec plan-review` (the line round 1 resolved them from). Those blocks refuse without them -- an empty `--effort` is refused by the wrapper and the round never reaches the check. The critique is in `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt`. Confirm success by the verdict file + a `THREAD_ID=` line; if neither appears, the run failed (auth/model) — stop and tell the user. stderr goes to a **file**, not `/dev/null`: it carries cosmetic MCP/auth noise, but it is also the ONLY place a quota or auth failure shows up — a 429 or 401 can present as exit 0 + valid `thread_id` + empty verdict file, and without the stderr file that is indistinguishable from a model that said nothing (see [FALLBACK.md](../../FALLBACK.md)).
 
 > **Do not add `< /dev/null`.** Historically it was mandatory: raw `codex exec` reads
 > stdin *in addition to* the prompt argument, so under a non-interactive driver (Claude
@@ -401,6 +401,8 @@ inlined again, per the rule below), then:
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 : "${THREAD_ID:?set THREAD_ID to the THREAD_ID round 1 printed; empty would start a fresh session}"
+: "${MODEL:?set MODEL to the model= value of claudex_roles.py --spec plan-review, as in round 1}"
+: "${EFFORT:?set EFFORT to the effort= value of claudex_roles.py --spec plan-review, as in round 1}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$THREAD_ID" --model "$MODEL" --effort "$EFFORT" \
   --prompt-file "$PLAN_RUN_DIR/review-prompt-r$ROUND.txt" \
   --out-file "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" \
@@ -650,12 +652,15 @@ Write this prompt **yourself** into `$PLAN_RUN_DIR/cold-read-prompt.txt`, and in
 text of `$PLAN_RUN_DIR/plan-sent-r$ROUND.md` with `ROUND` = the approving round -- the
 approving round's sent copy, the same file the check below gets, with the SHA-256 the
 compare block printed. Never inline the live `PLAN_FILE`: if it changed after the approval,
-the cold-read would review one text and be checked against another. The launch block
-refuses when `ROUND` is unset or the prompt does not contain that copy:
+the cold-read would review one text and be checked against another. The launch block is a
+new shell: start it with `PLAN_RUN_DIR`, `ROUND` and the round-1 `MODEL` and `EFFORT`. It
+refuses when any of them is unset or the prompt does not contain that copy:
 
 ```bash
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to the number of the approving round}"
+: "${MODEL:?set MODEL to the model= value of claudex_roles.py --spec plan-review, as in round 1}"
+: "${EFFORT:?set EFFORT to the effort= value of claudex_roles.py --spec plan-review, as in round 1}"
 python -I -c 'import sys; r = lambda p: open(p, "rb").read().replace(b"\r\n", b"\n"); s = r(sys.argv[1]); sys.exit(0 if s.strip() and s in r(sys.argv[2]) else 1)' "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" "$PLAN_RUN_DIR/cold-read-prompt.txt" || { echo "cold-read not run: the prompt does not inline plan-sent-r$ROUND.md"; exit 2; }
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$MODEL" --effort "$EFFORT" \
   --prompt-file "$PLAN_RUN_DIR/cold-read-prompt.txt" \

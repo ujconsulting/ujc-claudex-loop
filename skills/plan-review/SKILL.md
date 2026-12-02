@@ -288,7 +288,7 @@ reviewer's instructions. And the raw `codex exec` bypassed the wrapper, against
 `docs/betrieb.md`'s own rule — *"Auch Ping und Resume laufen über den Wrapper"* — giving
 up the sandbox pin, the path bounds, the stderr file, the timeout and the MCP shutdown
 in one go.
-Take `THREAD_ID` from the `THREAD_ID=` line the wrapper prints on stdout (`THREAD_ID=<id>`); the raw JSON event stream stays in the wrapper's stream file and never reaches you. Rounds 2..MAX run in a new shell, so carry that id over and set `THREAD_ID=<id>` there. The critique text lands in `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt` (Codex's last message). Read that file.
+Take `THREAD_ID` from the `THREAD_ID=` line the wrapper prints on stdout (`THREAD_ID=<id>`); the raw JSON event stream stays in the wrapper's stream file and never reaches you. Rounds 2..MAX run in a new shell, so carry that id over and set `THREAD_ID=<id>` there. The same goes for model and effort: the new shell has no `MODEL` or `EFFORT` either, so set `MODEL=<model>` and `EFFORT=<effort>` there too, with the `model=` and `effort=` values of `claudex_roles.py --spec plan-review` (the line round 1 resolved them from). The resume block refuses without them -- an empty `--effort` is refused by the wrapper and the round never reaches the check. The critique text lands in `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt` (Codex's last message). Read that file.
 
 > Note: stderr goes to a **file**, not `/dev/null` — it carries cosmetic MCP/auth noise, but it is also the ONLY place a quota or auth failure shows up. Read it whenever a round looks odd.
 >
@@ -302,6 +302,8 @@ Take `THREAD_ID` from the `THREAD_ID=` line the wrapper prints on stdout (`THREA
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 : "${THREAD_ID:?set THREAD_ID to the THREAD_ID round 1 printed; empty would start a fresh session}"
+: "${MODEL:?set MODEL to the model= value of claudex_roles.py --spec plan-review, as in round 1}"
+: "${EFFORT:?set EFFORT to the effort= value of claudex_roles.py --spec plan-review, as in round 1}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$THREAD_ID" --model "$MODEL" --effort "$EFFORT" \
   --prompt-file "$PLAN_RUN_DIR/review-prompt-r$ROUND.txt" \
   --out-file "$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt" \

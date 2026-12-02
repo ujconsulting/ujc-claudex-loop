@@ -63,7 +63,20 @@ machine check of the answer's form (task T29, plan `T29a-Kern`, Codex-approved i
   counts verdict lines over the same reasoning regions as the fallback. Contents of raw HTML
   literal blocks (`<pre>`, `<script>`, `<style>`, `<textarea>`) are hidden like fenced code.
   In attack-class mode a refused or unreadable input ends in exit 2 with `DECISION: no-review`
-  (it was exit 1).
+  (it was exit 1). Raw HTML blocks of CommonMark type 6 (`<div>`, `<table>`, `<details>` ...,
+  up to the next blank line) no longer supply plan headings, tables or verification items; an
+  HTML line directly below the plan table is still refused as a row. The fallback adapter
+  requires the closing verdict to own the last physical line of the answer field as sent, so a
+  `<think>` span on that line gives the same `revise` as the native check. `stage-plan` reports
+  a failed write or close as `STAGE: refused` and removes only the partial copy it created
+  itself (checked by file identity), so a retry at the same path works.
+  `CLAUDEX_FALLBACK_MIN_FINDINGS` is read in the legacy modes only; an invalid value there is a
+  usage error (exit 2), not a traceback, and it no longer affects the attack-class modes.
+  Exposure fallback rounds carry their own log heading (`exposure input only (exposed files,
+  deployment config, diff)`). Every plan and exposure launch block demands `MODEL`/`EFFORT`
+  (`EXPOSURE_MODEL`/`EXPOSURE_EFFORT`) from the role resolver, since each Bash call is a new
+  shell. The READMEs separate the native from the fallback decision and a revision round from
+  an invalid attempt, and list what the adapter sends per mode.
 - **Upgrade note: native plan reviews are restricted too.** `attack_classes.py stage-plan` applies
   the fallback reader's limits to every plan round, native Codex included: at most 4 MiB, no file
   whose name matches the credential-name filter, no link anywhere below the allowed root. A native

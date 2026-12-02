@@ -375,6 +375,9 @@ what lets a stronger model run at medium effort inside the ceiling.
 
 ```bash
 ATTEMPT=1   # 2 only for the one format rerun below
+# Every Bash call is a new shell: hand over the model= and effort= of `claudex_roles.py --spec exposure-review`.
+: "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
+: "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
   --prompt-file "$SCRATCH/exposure-<component>.txt" --out-file "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" \
   --err-file "$SCRATCH/exposure-<component>-a$ATTEMPT-stderr.txt"
@@ -461,6 +464,8 @@ judged alone with `--attempt 2` (its check is a new call started with `ATTEMPT=2
 ATTEMPT=2
 # An empty id makes the wrapper open a FRESH session instead of resuming this one.
 : "${EXPOSURE_THREAD_ID:?set EXPOSURE_THREAD_ID to the THREAD_ID attempt 1 printed}"
+: "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
+: "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$EXPOSURE_THREAD_ID" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
   --prompt-file "$SCRATCH/exposure-<component>-rerun.txt" --out-file "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" \
   --err-file "$SCRATCH/exposure-<component>-a$ATTEMPT-stderr.txt"

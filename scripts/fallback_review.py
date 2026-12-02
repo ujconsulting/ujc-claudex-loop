@@ -309,6 +309,18 @@ def _indent(line):
 # carries any of the four closing tags. Case-insensitive, as in CommonMark.
 _HTML_LITERAL_OPEN = re.compile(r"^<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
 _HTML_LITERAL_CLOSE = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
+# CommonMark HTML block type 6: `<` or `</` and a block tag name, then whitespace, `>`,
+# `/>` or the line end; the block runs to the next blank line (gate N2 SECURITY-1).
+_HTML_BLOCK_OPEN = re.compile(
+    r"^</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col"
+    r"|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form"
+    r"|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu"
+    r"|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table"
+    r"|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t>]|/>|$)", re.IGNORECASE)
+# What the opening line of a type-6 block becomes: not blank, so that directly below a
+# table it is still a body row and refused (fail closed, as before), but nothing that
+# could read as a heading, a table line or a list item.
+_HTML_BLOCK_MARK = "<html block>"
 
 
 def _visible_lines(text):
@@ -317,11 +329,18 @@ def _visible_lines(text):
     a heading, table or test item shown as an example is not the plan's own. A blanked
     line ends a table like a blank line does. A fence closes only on
     a line of the SAME character, at least as long, with nothing after it (CommonMark):
-    ```` is not closed by ```, and ``` is not closed by ```python or ~~~."""
-    out, fence, comment, literal = [], None, False, False
+    ```` is not closed by ```, and ``` is not closed by ```python or ~~~.
+
+    HTML blocks of type 6 (`<div>`, `</table>`, `<details>` ...; gate N2 SECURITY-1) are
+    raw HTML up to the next blank line: their lines are blanked, the opening line becomes
+    _HTML_BLOCK_MARK, which ends nothing and is refused as a row directly below a table."""
+    out, fence, comment, literal, block = [], None, False, False, False
     for line in _nl(text).split("\n"):
         s = line.strip()
-        if literal:
+        if block:
+            block = bool(s)
+            out.append("")
+        elif literal:
             literal = not _HTML_LITERAL_CLOSE.search(s)
             out.append("")
         elif comment:
@@ -347,6 +366,10 @@ def _visible_lines(text):
             # Indented 4 columns or more, the line is indented code, not an HTML block.
             literal = not _HTML_LITERAL_CLOSE.search(s)
             out.append("")
+        elif _HTML_BLOCK_OPEN.match(s) and _indent(line) < 4:
+            # Type 6: may interrupt a paragraph, ends at the next blank line only.
+            block = True
+            out.append(_HTML_BLOCK_MARK)
         else:
             out.append(line)
     return out
@@ -393,7 +416,8 @@ def _is_delimiter_row(line):
 # when a block quote, ATX heading, fence, thematic break or list item starts). Anything
 # else after the table is a body row, a line WITHOUT a pipe included (one cell). An HTML
 # line is deliberately not listed: where unsure, the line counts as a row and is checked.
-# Only a raw literal block (`<pre>` etc.) ends the table, because _visible_lines blanks it.
+# Only a raw literal block (`<pre>` etc.) ends the table, because _visible_lines blanks it;
+# a type-6 block (`<div>` ...) leaves its _HTML_BLOCK_MARK, a refused row (gate N2 SECURITY-1).
 _BLOCK_START = re.compile(
     r"^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|`{3,}|~{3,}"
     r"|(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
@@ -829,6 +853,10 @@ COMPAT_TOLERATED_CODES = frozenset({404, 405})
 # the limitation the reader has to see: this reviewer got the plan text and
 # nothing else -- no repo, no tools.
 FALLBACK_LABEL = "fallback — plan-text only, no repo access"
+# The exposure pass sends more than plan text: the numbered exposed files, the
+# deployment configuration and the diff. Its heading says so (gate-2 DOCS-2).
+EXPOSURE_FALLBACK_LABEL = ("fallback — exposure input only (exposed files, deployment "
+                           "config, diff), no repo access")
 
 EGRESS_ALLOW_ENV = "CLAUDEX_EGRESS_ALLOW"
 EGRESS_FILE_ENV = "CLAUDEX_EGRESS_ALLOWLIST"
@@ -1603,7 +1631,8 @@ def run_review(p, args, plan_hash, user_content, plan_text=None):
         args.decision = decision
     elif ac_mode:
         code, status, decision = validate_attack_classes(
-            critique, ac_mode, plan_text, getattr(args, "attempt", 1), raw=raw_answer)
+            critique, ac_mode, plan_text, getattr(args, "attempt", 1), raw=raw_answer,
+            field=reasoning if answer_from_reasoning else content)
         if answer_from_reasoning:
             status += " | answer taken from the reasoning field (content was empty)"
         # The unsafe signal is read from everything the model sent (a HIGH head or an
@@ -1632,7 +1661,8 @@ def run_review(p, args, plan_hash, user_content, plan_text=None):
     # (via <reviewer>, fallback — plan-text only, no repo access)". Both halves of
     # that rule were broken: the log was optional, and the heading dropped the
     # limitation the rule exists to put in front of the reader (audit 2026-08-30).
-    label = FALLBACK_LABEL if code == 0 else f"{FALLBACK_LABEL}, INVALID ATTEMPT, does not count as a round"
+    base = EXPOSURE_FALLBACK_LABEL if ac_mode == "exposure" else FALLBACK_LABEL
+    label = base if code == 0 else f"{base}, INVALID ATTEMPT, does not count as a round"
     entry = (f"\n## Round {args.round_no} — {p['model']} (via {p['name']}, {label})\n\n"
              f"_Status: {status} · plan SHA256 {plan_hash}_\n\n")
     if decision:
@@ -1996,7 +2026,16 @@ def _verdict_line_count(text, mode):
     return sum(1 for ln in _regions(text).split("\n") if any_rx.match(ln.strip()))
 
 
-def checked_coverage(answer, mode, plan_text=None, raw=None):
+def _closing_line_owned(field, mode):
+    """True when the last non-blank PHYSICAL line of `field` (the answer field as the
+    provider sent it, reasoning spans included) is the closing verdict line on its own --
+    the rule attack_class_coverage() applies to the native answer file (gate N2 DOD-1)."""
+    lines = [ln for ln in _nl(field).split("\n") if ln.strip()]
+    name = "EXPOSURE" if mode == "exposure" else "VERDICT"
+    return bool(lines) and _verdict_re(name).match(lines[-1].strip()) is not None
+
+
+def checked_coverage(answer, mode, plan_text=None, raw=None, field=None):
     """attack_class_coverage() plus the two contradiction rules -- the ONE coverage check
     behind both the native checker (attack_classes.py check) and the fallback adapter, so
     the two cannot disagree on the same answer (gate finding DOD-1).
@@ -2005,6 +2044,11 @@ def checked_coverage(answer, mode, plan_text=None, raw=None):
     AND the separate reasoning field. A second verdict line or a finding head there that
     the visible answer does not carry makes the block incomplete (R2 finding 5, R3 finding
     1); heads are matched as a multiset by (id, severity), in linear time.
+
+    `field` (adapter only) is the answer field `answer` was stripped from. Its closing
+    verdict must own the last physical line there, as in the native answer file: a
+    `<think>` span sharing or following that line makes the block incomplete (gate N2
+    DOD-1), where stripping the span first would have accepted it.
 
     Exposure: an UNSAFE signal (in `raw` if given, else in the answer) against a verdict
     that is not `EXPOSURE: UNSAFE` is a contradiction -- incomplete, never COMPLETE. The
@@ -2016,6 +2060,9 @@ def checked_coverage(answer, mode, plan_text=None, raw=None):
     name = "EXPOSURE" if mode == "exposure" else "VERDICT"
     sent = answer if raw is None else raw
     extra, hidden = [], []
+    if field is not None and not _closing_line_owned(field, mode):
+        extra.append(f"the {name}: line does not stand on the last line of its own in the "
+                     f"answer as sent (a <think> span shares or follows it)")
     if raw is not None:
         if _verdict_line_count(raw, mode) > 1:
             extra.append(f"more than one {name}: line in what the provider sent (a <think> "
@@ -2039,7 +2086,7 @@ def checked_coverage(answer, mode, plan_text=None, raw=None):
     return cov
 
 
-def validate_attack_classes(critique, mode, plan_text, attempt=1, raw=None):
+def validate_attack_classes(critique, mode, plan_text, attempt=1, raw=None, field=None):
     """The attack-class modes: (exit_code, status_line, decision).
 
     The same checker and the same decision table as attack_classes.py -- this IS the
@@ -2055,7 +2102,7 @@ def validate_attack_classes(critique, mode, plan_text, attempt=1, raw=None):
     against a visible SAFE verdict is incomplete, and the status shows `RESULT: UNSAFE`."""
     name = "EXPOSURE" if mode == "exposure" else "VERDICT"
     try:
-        cov = checked_coverage(critique, mode, plan_text, raw)
+        cov = checked_coverage(critique, mode, plan_text, raw, field)
         sent = critique if raw is None else raw
         decision, _check_exit = coverage_decision(mode, cov, sent, attempt)
         unsafe_hidden = (mode == "exposure" and raw is not None and unsafe_signal(raw)
@@ -2148,10 +2195,11 @@ def main():
                          "appear or the review is invalid (exit 3); the FIRST "
                          "value of each entry counts as its passing value for "
                          "the rubber-stamp gate")
-    ap.add_argument("--min-findings", type=int,
-                    default=int(os.environ.get("CLAUDEX_FALLBACK_MIN_FINDINGS", "3")),
-                    help="round 1: an APPROVED with fewer numbered findings is "
-                         "treated as a rubber stamp (exit 3)")
+    ap.add_argument("--min-findings", type=int, default=None,
+                    help="legacy modes, round 1: an APPROVED with fewer numbered findings "
+                         "is treated as a rubber stamp (exit 3); default "
+                         "CLAUDEX_FALLBACK_MIN_FINDINGS, else 3. Not used with "
+                         "--attack-classes")
     ap.add_argument("--attack-classes", choices=("plan", "exposure"),
                     help="attack-class mode (plan T29a): the reply must end in the AC1..AC10 "
                          "block; checked by attack_class_coverage() instead of the minimum "
@@ -2186,6 +2234,15 @@ def main():
                 ap.error(f"--attempt must be 1 or 2, not {args.attempt}")
         else:
             ap.decision_envelope = False
+            # The environment default is read here, in the one mode that uses it: an
+            # invalid value used to raise a traceback while the parser was still being
+            # built, even in the attack-class modes, which ignore it (gate-2 QUALITY-2).
+            if args.min_findings is None:
+                raw = os.environ.get("CLAUDEX_FALLBACK_MIN_FINDINGS", "3")
+                try:
+                    args.min_findings = int(raw)
+                except ValueError:
+                    ap.error(f"CLAUDEX_FALLBACK_MIN_FINDINGS must be an integer, not {_ascii(raw, 40)!r}")
     except _UsageError as exc:
         return _usage_no_review(ap, str(exc))
     if args.attack_classes:

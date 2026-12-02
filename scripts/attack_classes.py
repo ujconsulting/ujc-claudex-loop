@@ -338,10 +338,46 @@ def cmd_stage_plan(a) -> int:
     except OSError as exc:
         _out(["STAGE: refused", f"REASON: cannot create {a.to} exclusively: {exc}"])
         return 2
-    with os.fdopen(fd, "wb") as fh:
+    # A failed write or close must not leave a partial copy behind: it would block the
+    # retry at the same round path and could pass for a complete one (gate-2 QUALITY-1).
+    own = fh = None
+    try:
+        own = os.fstat(fd)
+        fh = os.fdopen(fd, "wb")
         fh.write(data)
+        fh.close()
+    except OSError as exc:
+        _close_quietly(fh, fd)
+        _discard_own(a.to, own)
+        _out(["STAGE: refused", f"REASON: cannot write {a.to}: {exc}"])
+        return 2
     _out(["STAGE: ok", f"SHA256: {hashlib.sha256(data).hexdigest()}"])
     return 0
+
+
+def _close_quietly(fh, fd: int) -> None:
+    """Release the staging handle after a failure; a second failure changes nothing."""
+    try:
+        if fh is not None:
+            fh.close()
+        else:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _discard_own(path: str, own) -> None:
+    """Remove the copy this run created -- and only that one: the name is unlinked only
+    while it still points at the file whose identity was taken from the creating handle
+    (no link followed). Without that identity nothing is removed."""
+    if own is None:
+        return
+    try:
+        now = os.stat(path, follow_symlinks=False)
+        if (now.st_dev, now.st_ino) == (own.st_dev, own.st_ino):
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -456,6 +456,9 @@ Mechanics as Step 2, with the model and effort the resolver printed:
 
 ```bash
 ATTEMPT=1   # per round: 1, and 2 only for the one format rerun below
+# Every Bash call is a new shell: hand over the model= and effort= of `claudex_roles.py --spec exposure-review`.
+: "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
+: "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
   --prompt-file "$SCRATCH_DIR/exposure-prompt-r$ROUND.txt" \
   --out-file "$SCRATCH_DIR/exposure-r$ROUND-a$ATTEMPT.txt" --err-file "$SCRATCH_DIR/exposure-stderr-r$ROUND-a$ATTEMPT.txt"
@@ -550,6 +553,8 @@ Log the check output with the report. Then, by `DECISION`:
   ATTEMPT=2
   # An empty id makes the wrapper open a FRESH session instead of resuming this one.
   : "${EXPOSURE_THREAD_ID:?set EXPOSURE_THREAD_ID to the THREAD_ID attempt 1 printed}"
+  : "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
+  : "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
   python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$EXPOSURE_THREAD_ID" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
     --prompt-file "$SCRATCH_DIR/exposure-rerun-r$ROUND.txt" \
     --out-file "$SCRATCH_DIR/exposure-r$ROUND-a$ATTEMPT.txt" --err-file "$SCRATCH_DIR/exposure-stderr-r$ROUND-a$ATTEMPT.txt"

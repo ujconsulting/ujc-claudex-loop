@@ -1080,9 +1080,9 @@ def test_the_plan_text_reaches_the_check_only_as_a_parameter(adapter, monkeypatc
     seen = []
     real = fr.validate_attack_classes
 
-    def spy(critique, mode, plan_text, attempt=1, raw=None):
+    def spy(critique, mode, plan_text, attempt=1, raw=None, field=None):
         seen.append(plan_text)
-        return real(critique, mode, plan_text, attempt, raw=raw)
+        return real(critique, mode, plan_text, attempt, raw=raw, field=field)
     monkeypatch.setattr(fr, "validate_attack_classes", spy)
     adapter.replies["one"] = plan_answer()
     adapter.run("--attack-classes", "plan")
@@ -1255,3 +1255,234 @@ def test_pre_inside_a_fence_opens_no_html_block():
     plan = real[:start] + "```\n<pre>\n```\n\n" + real[start:]
     c = cov(plan_answer(), "plan", plan)
     assert c.complete, c.reasons
+
+
+# --- Gate-N2 SECURITY-1: an HTML block of type 6 (<div> etc.) is raw HTML, not the plan --
+# CommonMark type 6 opens on `<tag` or `</tag` (block tag names) followed by whitespace,
+# `>`, `/>` or the line end and runs to the next blank line.
+
+@pytest.mark.parametrize("opener", ["<div>", "<DIV class=\"x\">", "</table>", "<details>", "<p/>", "   <section"])
+def test_the_required_heading_inside_a_div_block_does_not_count(opener):
+    real = plan_doc()
+    start, _end = _section_text(real)
+    head = "## Network surface and attack classes\n"
+    plan = real[:start] + opener + "\n" + head + real[start + len(head):]
+    assert_incomplete(cov(plan_answer(), "plan", plan), "Network surface")
+
+
+def test_the_only_table_inside_a_div_block_does_not_count():
+    real = plan_doc()
+    head = "## Network surface and attack classes\n\n"
+    start = real.index(head) + len(head)
+    plan = real[:start] + "<div>\n" + real[start:]
+    assert_incomplete(cov(plan_answer(), "plan", plan), "exactly one table")
+
+
+def test_a_verification_item_inside_a_div_block_does_not_count():
+    plan = plan_doc(rows={8: "yes"}, verification=(
+        "<div>\n1. [AC8] a two-user pytest that proves the lockout keeps the right code out\n"))
+    assert_incomplete(cov(plan_answer(), "plan", plan), "[AC8]")
+
+
+def test_a_div_block_ends_at_the_blank_line_and_leaves_the_real_plan_alone():
+    real = plan_doc()
+    start, _end = _section_text(real)
+    plan = (real[:start] + "<div>\n## Example\n| a | b |\n|---|---|\n</div>\n\n" + real[start:])
+    c = cov(plan_answer(), "plan", plan)
+    assert c.complete, c.reasons
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+def test_an_indented_div_is_code_and_hides_nothing(indent):
+    real = plan_doc()
+    start, _end = _section_text(real)
+    plan = real[:start] + f"{indent}<div>\n" + real[start:]
+    c = cov(plan_answer(), "plan", plan)
+    assert c.complete, c.reasons
+
+
+def test_a_div_directly_below_the_table_is_still_a_refused_body_row():
+    """Fail closed as before the fix: an HTML line right after the table, without a blank
+    line, is checked as a table row and refused -- it does not silently end the table."""
+    plan = plan_doc(extra_table="<div>\n| AC11 | yes | hidden | x |\n")
+    assert_incomplete(cov(plan_answer(), "plan", plan), "unexpected table row")
+
+
+def test_a_div_block_inside_a_fence_or_a_non_block_tag_hides_nothing():
+    real = plan_doc()
+    start, _end = _section_text(real)
+    for prefix in ("```\n<div>\n```\n", "<divx>\n\n", "<span>\n\n"):
+        c = cov(plan_answer(), "plan", real[:start] + prefix + real[start:])
+        assert c.complete, (prefix, c.reasons)
+
+
+# --- Gate-N2 DOD-1: the closing verdict owns its physical line in the field as sent ----
+# A paired reasoning span on the verdict line: the native checker sees one physical line
+# `<think>..</think>VERDICT: APPROVED` (no closing line), the fallback used to strip the
+# span first and accept.
+
+SPAN_ON_THE_VERDICT_LINE = [
+    "<think>looks fine</think>VERDICT: APPROVED",
+    "VERDICT: APPROVED<think>looks fine</think>",
+    "VERDICT: APPROVED\n<think>looks fine</think>",
+]
+
+
+@pytest.mark.parametrize("verdict", SPAN_ON_THE_VERDICT_LINE)
+def test_a_paired_span_on_the_verdict_line_is_refused_on_both_paths(adapter, tmp_path, verdict):
+    answer = plan_answer(verdict=verdict)
+    ncode, nout = _native_cli(tmp_path, answer, plan_doc())
+    assert ncode == 1 and nout[2] == "DECISION: revise", nout
+    adapter.replies["one"] = answer
+    acode, out, _err = adapter.run("--attack-classes", "plan")
+    assert (acode, out) == (fr.EXIT_AC_INCOMPLETE, "DECISION: revise\n")
+    assert nout[2] == out.strip()
+
+
+def test_a_paired_span_on_the_verdict_line_in_the_reasoning_field_is_refused(adapter, monkeypatch):
+    _reply_with(monkeypatch, _message(
+        content="", reasoning_content=plan_answer(verdict="<think>ok</think>VERDICT: APPROVED")))
+    code, out, _err = adapter.run("--attack-classes", "plan")
+    assert (code, out) == (fr.EXIT_AC_INCOMPLETE, "DECISION: revise\n")
+
+
+def test_a_span_on_its_own_line_before_the_block_accepts_on_both_paths(adapter, tmp_path):
+    answer = plan_answer(pre="Fine.\n<think>looks fine</think>\n")
+    ncode, nout = _native_cli(tmp_path, answer, plan_doc())
+    assert (ncode, nout[:3]) == (0, ["COVERAGE: COMPLETE", "RESULT: APPROVED", "DECISION: accept"]), nout
+    adapter.replies["one"] = answer
+    acode, out, _err = adapter.run("--attack-classes", "plan")
+    assert (acode, out) == (0, "DECISION: accept\n")
+
+
+# --- Gate-2 QUALITY-1: a failed write or close leaves no partial sent copy -----------
+
+class _BrokenWriter:
+    """Stands in for the file object of the staged copy: writes `keep` bytes to the real
+    descriptor (a partial copy on disk), then fails on write or on close."""
+
+    def __init__(self, fd, fail_on):
+        self.fd, self.fail_on, self.closed = fd, fail_on, False
+
+    def write(self, data):
+        os.write(self.fd, data[:3])
+        if self.fail_on == "write":
+            raise OSError(28, "No space left on device")
+        os.write(self.fd, data[3:])
+        return len(data)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        os.close(self.fd)
+        if self.fail_on == "close":
+            raise OSError(5, "Input/output error")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+@pytest.mark.parametrize("fail_on", ["write", "close"])
+def test_stage_plan_failure_after_creation_refuses_and_leaves_nothing(tmp_path, monkeypatch, capsys, fail_on):
+    from types import SimpleNamespace
+    fr_mod = attack_classes._load("fallback_review")
+    monkeypatch.setattr(fr_mod, "read_confined_bytes", lambda path, label: b"# Plan\nbody\n")
+    dst = tmp_path / "plan-sent-r1.md"
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: _BrokenWriter(fd, fail_on))
+    code = attack_classes.cmd_stage_plan(SimpleNamespace(plan="PLAN.md", to=str(dst)))
+    out = capsys.readouterr().out
+    assert code != 0
+    assert "STAGE: refused" in out and "STAGE: ok" not in out, out
+    assert not dst.exists()
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    assert attack_classes.cmd_stage_plan(SimpleNamespace(plan="PLAN.md", to=str(dst))) == 0
+    assert dst.read_bytes() == b"# Plan\nbody\n"
+
+
+def test_stage_plan_cleanup_never_removes_a_file_it_did_not_create(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    fr_mod = attack_classes._load("fallback_review")
+    monkeypatch.setattr(fr_mod, "read_confined_bytes", lambda path, label: b"# Plan\n")
+    dst = tmp_path / "plan-sent-r1.md"
+
+    def swap_then_fail(fd, *a, **k):
+        # Someone replaces the freshly created name before the failure is handled.
+        os.close(fd)
+        os.replace(tmp_path / "other.md", dst)
+        raise OSError(5, "Input/output error")
+
+    (tmp_path / "other.md").write_bytes(b"not ours\n")
+    monkeypatch.setattr(os, "fdopen", swap_then_fail)
+    code = attack_classes.cmd_stage_plan(SimpleNamespace(plan="PLAN.md", to=str(dst)))
+    assert code != 0 and "STAGE: refused" in capsys.readouterr().out
+    assert dst.read_bytes() == b"not ours\n"
+
+
+# --- Gate-2 QUALITY-2: the legacy minimum is read in the legacy mode only ------------
+
+def test_invalid_min_findings_env_does_not_break_an_attack_class_run(adapter, monkeypatch):
+    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "three")
+    adapter.replies["one"] = plan_answer()
+    code, out, err = adapter.run("--attack-classes", "plan")
+    assert (code, out) == (0, "DECISION: accept\n"), err
+    assert "Traceback" not in err
+
+
+def test_invalid_min_findings_env_is_a_clean_usage_error_in_legacy_mode(adapter, monkeypatch):
+    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "three")
+    adapter.replies["one"] = "Fine.\nVERDICT: APPROVED\n"
+    with pytest.raises(SystemExit) as exc:
+        adapter.run()
+    assert exc.value.code == 2
+    assert adapter.calls == [] and adapter.log() == ""
+
+
+def test_invalid_min_findings_env_through_the_cli_has_no_traceback(tmp_path):
+    plan = tmp_path / "PLAN.md"
+    plan.write_text("# Plan\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDEX_")}
+    env["CLAUDEX_FALLBACK_MIN_FINDINGS"] = "three"
+    done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPTS / "fallback_review.py"),
+                           "--plan", str(plan), "--append-log", str(tmp_path / "LOG.md")],
+                          cwd=tmp_path, capture_output=True, timeout=60, env=env)
+    assert done.returncode == 2 and done.stdout == b"", done.stderr
+    assert b"Traceback" not in done.stderr and b"CLAUDEX_FALLBACK_MIN_FINDINGS" in done.stderr
+    assert not (tmp_path / "LOG.md").exists()
+
+
+def test_min_findings_env_still_applies_in_legacy_mode(adapter, monkeypatch):
+    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "0")
+    adapter.replies["one"] = "Fine.\nVERDICT: APPROVED\n"
+    code, _out, _err = adapter.run()
+    assert code == 0
+    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "3")
+    code, _out, _err = adapter.run()
+    assert code == 3
+
+
+# --- Gate-2 DOCS-2: the exposure log heading names what was sent ---------------------
+
+def _round_headings(log):
+    return [ln for ln in log.splitlines() if ln.startswith("## Round")]
+
+
+def test_exposure_round_heading_does_not_claim_plan_text_only(adapter):
+    adapter.replies["one"] = exposure()
+    code, out, _err = adapter.run("--attack-classes", "exposure", "--system-file", "@system")
+    assert (code, out) == (0, "DECISION: accept\n")
+    heads = _round_headings(adapter.log())
+    assert len(heads) == 1 and "plan-text only" not in heads[0], heads
+    assert fr.EXPOSURE_FALLBACK_LABEL in heads[0]
+
+
+def test_plan_round_heading_keeps_the_plan_label(adapter):
+    adapter.replies["one"] = plan_answer()
+    adapter.run("--attack-classes", "plan")
+    heads = _round_headings(adapter.log())
+    assert len(heads) == 1 and fr.FALLBACK_LABEL in heads[0], heads

@@ -150,12 +150,23 @@ def _posix(path) -> str:
 
 def _fake_wrapper(tmp_path, log):
     """tools/codex_ro.py in the run's cwd: logs its argv, writes its --out-file and
-    prints a THREAD_ID line, like the real wrapper on a fresh exec."""
+    prints a THREAD_ID line, like the real wrapper on a fresh exec.
+
+    Like the real wrapper's argparse (`--effort` has `choices`, scripts/codex_ro.py), it
+    refuses an empty `--model` and an `--effort` outside the allowed set with exit 2. It
+    logs that refusal as a `REFUSED` line, so a test can tell "the block stopped before
+    the wrapper" from "the wrapper was started and refused" (code review 2, TESTS 1)."""
     tools = tmp_path / "tools"
     tools.mkdir(exist_ok=True)
     (tools / "codex_ro.py").write_text(
         "import sys\n"
         "a = sys.argv[1:]\n"
+        "def val(f):\n"
+        "    return a[a.index(f) + 1] if f in a and a.index(f) + 1 < len(a) else None\n"
+        "if ('--model' in a and not val('--model')) or ('--effort' in a and val('--effort')"
+        " not in ('low', 'medium', 'high', 'xhigh', 'max')):\n"
+        f"    open({str(log)!r}, 'a', encoding='utf-8').write('REFUSED ' + ' '.join(a) + '\\n')\n"
+        "    sys.exit(2)\n"
         f"open({str(log)!r}, 'a', encoding='utf-8').write('WRAPPER ' + ' '.join(a) + '\\n')\n"
         "out = a[a.index('--out-file') + 1]\n"
         "open(out, 'w', encoding='utf-8').write('answer\\n')\n"
@@ -222,7 +233,7 @@ def test_cold_read_starts_only_on_the_approving_rounds_sent_copy(tmp_path, round
     log = tmp_path / "calls.log"
     _fake_wrapper(tmp_path, log)
     block = _fence_with("claudex-loop", "cold-read-prompt.txt", "codex_ro.py")
-    done = _run(tmp_path, f'PLAN_RUN_DIR="{_posix(run_dir)}"\n'
+    done = _run(tmp_path, f'PLAN_RUN_DIR="{_posix(run_dir)}"\nMODEL=m1\nEFFORT=medium\n'
                 + ("ROUND=3\n" if round_set else "") + block)
     ran = log.exists() and "WRAPPER" in log.read_text(encoding="utf-8")
     assert ran == launched, done.stdout.decode() + done.stderr.decode()
@@ -265,8 +276,11 @@ def test_exposure_attempts_run_wrapper_then_checker_on_that_answer(tmp_path, nam
     _fake_wrapper(tmp_path, log)
     plugin = _fake_plugin(tmp_path, log)
     (tmp_path / "s").mkdir()
+    # EXPOSURE_MODEL/EXPOSURE_EFFORT: the strict stand-in refuses empty values, and these
+    # blocks take them from an earlier shell (follow-up reported for code-review/audit).
     head = (f'SCRATCH_DIR="{_posix(tmp_path / "s")}"\nSCRATCH="$SCRATCH_DIR"\nROUND=1\n'
-            f'CLAUDE_PLUGIN_ROOT="{_posix(plugin)}"\n')
+            f'CLAUDE_PLUGIN_ROOT="{_posix(plugin)}"\n'
+            'EXPOSURE_MODEL=m-x\nEXPOSURE_EFFORT=high\n')
     # Inspection r3, finding 7: every block is its own Bash call, a fresh shell. Only what
     # the runner hands over by hand survives: attempt number, wrapper exit, thread id.
     w1 = _run(tmp_path, head + first)
@@ -365,7 +379,8 @@ def test_plan_resume_refuses_without_the_captured_session(tmp_path, name):
     run_dir.mkdir()
     log = tmp_path / "calls.log"
     _fake_wrapper(tmp_path, log)
-    done = _run(tmp_path, f'PLAN_RUN_DIR="{_posix(run_dir)}"\nROUND=2\nTHREAD_ID=\n' + block)
+    done = _run(tmp_path, f'PLAN_RUN_DIR="{_posix(run_dir)}"\nROUND=2\nTHREAD_ID=\n'
+                'MODEL=m1\nEFFORT=medium\n' + block)
     assert done.returncode != 0
     assert not log.exists(), log.read_text(encoding="utf-8")
 
@@ -403,7 +418,7 @@ def test_plan_round_one_thread_id_reaches_the_resume(tmp_path, name):
     plugin = tmp_path / "plugin"
     (plugin / "scripts").mkdir(parents=True)
     (plugin / "scripts" / "claudex_roles.py").write_text(
-        "print('role=plan-review model=m1 effort=e1')\n", encoding="utf-8")
+        "print('role=plan-review model=m1 effort=medium')\n", encoding="utf-8")
     head = (f'PLAN_RUN_DIR="{_posix(run_dir)}"\nCLAUDE_PLUGIN_ROOT="{_posix(plugin)}"\n'
             'TARGET=.\n')
     done = _run(tmp_path, head + "ROUND=1\n" + first[0])
@@ -412,12 +427,100 @@ def test_plan_round_one_thread_id_reaches_the_resume(tmp_path, name):
     ids = [ln[len("THREAD_ID="):] for ln in done.stdout.decode().splitlines()
            if ln.startswith("THREAD_ID=")]
     assert ids == ["thr-1"], done.stdout.decode()
-    done = _run(tmp_path, head + f"ROUND=2\nTHREAD_ID={ids[0]}\n" + resume)
+    # Code review 2, DOD 2: MODEL and EFFORT are handed over like THREAD_ID, from the
+    # role spec round 1 resolved -- the new shell has nothing else.
+    done = _run(tmp_path, head + f"ROUND=2\nTHREAD_ID={ids[0]}\nMODEL=m1\nEFFORT=medium\n"
+                + resume)
     assert done.returncode == 0, done.stdout.decode() + done.stderr.decode()
     calls = log.read_text(encoding="utf-8").splitlines()
     assert len(calls) == 2, calls
+    assert [c.split()[0] for c in calls] == ["WRAPPER", "WRAPPER"], calls
     argv = calls[1].split()
     assert argv[argv.index("--resume") + 1] == "thr-1", calls
+    for line in calls:
+        a = line.split()
+        assert (a[a.index("--model") + 1], a[a.index("--effort") + 1]) == ("m1", "medium"), calls
+
+
+# --- code review 2 (DOD 2, TESTS 1): model and effort in every fresh-shell launch -------
+
+def _plan_launch_blocks():
+    return [
+        ("plan-review", "resume", _fence_with("plan-review", '--resume "$THREAD_ID"', "codex_ro.py")),
+        ("claudex-loop", "resume", _fence_with("claudex-loop", '--resume "$THREAD_ID"', "codex_ro.py")),
+        ("claudex-loop", "cold-read",
+         _fence_with("claudex-loop", "cold-read-prompt.txt", "codex_ro.py")),
+    ]
+
+
+def _launch_case(tmp_path, values):
+    """A run folder in which the launch block would get past every other guard: sent copy
+    inlined in the cold-read prompt, ROUND and THREAD_ID handed over."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "plan-sent-r2.md").write_text("# Plan\nthe approved text\n", encoding="utf-8",
+                                             newline="\n")
+    (run_dir / "cold-read-prompt.txt").write_text(
+        "=== BEGIN PLAN ===\n# Plan\nthe approved text\n=== END PLAN ===\n",
+        encoding="utf-8", newline="\n")
+    head = f'PLAN_RUN_DIR="{_posix(run_dir)}"\nTARGET=.\nROUND=2\nTHREAD_ID=thr-1\n'
+    # `unset` also drops whatever the test process happened to inherit
+    for key in ("MODEL", "EFFORT"):
+        head += f"{key}={values[key]}\n" if key in values else f"unset {key}\n"
+    return head
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
+@pytest.mark.parametrize("idx", [0, 1, 2], ids=["plan-review-resume", "claudex-loop-resume",
+                                                "claudex-loop-cold-read"])
+@pytest.mark.parametrize("missing", ["MODEL", "EFFORT"])
+def test_plan_launch_blocks_refuse_without_model_or_effort(tmp_path, idx, missing):
+    """Code review 2, DOD 2: every Bash call is a new shell. The resume and cold-read
+    blocks used $MODEL/$EFFORT set in round 1's shell; with only THREAD_ID handed over the
+    real wrapper got `--effort ""` and refused, so the round never reached the checker.
+    The block must stop on its own, before the wrapper, naming what is missing."""
+    name, _, block = _plan_launch_blocks()[idx]
+    log = tmp_path / "calls.log"
+    _fake_wrapper(tmp_path, log)
+    values = {"MODEL": "gpt-x", "EFFORT": "low"}
+    del values[missing]
+    done = _run(tmp_path, _launch_case(tmp_path, values) + block)
+    assert done.returncode != 0
+    assert not log.exists(), log.read_text(encoding="utf-8")
+    assert missing in done.stderr.decode(), done.stderr.decode()
+    guard = f': "${{{missing}:?'
+    assert guard in block and block.index(guard) < block.index("codex_ro.py"), (name, missing)
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
+@pytest.mark.parametrize("idx", [0, 1, 2], ids=["plan-review-resume", "claudex-loop-resume",
+                                                "claudex-loop-cold-read"])
+def test_plan_launch_blocks_pass_the_handed_over_model_and_effort(tmp_path, idx):
+    """Code review 2, TESTS 1: with the values handed over -- a non-default role override
+    here -- exactly those reach the wrapper's argv, not a wrapper default."""
+    name, kind, block = _plan_launch_blocks()[idx]
+    log = tmp_path / "calls.log"
+    _fake_wrapper(tmp_path, log)
+    done = _run(tmp_path, _launch_case(tmp_path, {"MODEL": "gpt-x", "EFFORT": "low"}) + block)
+    assert done.returncode == 0, done.stdout.decode() + done.stderr.decode()
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 1 and calls[0].split()[0] == "WRAPPER", calls
+    a = calls[0].split()
+    assert a[a.index("--model") + 1] == "gpt-x", calls
+    assert a[a.index("--effort") + 1] == "low", calls
+    if kind == "resume":
+        assert a[a.index("--resume") + 1] == "thr-1", calls
+    else:
+        assert "--resume" not in a, calls
+
+
+@pytest.mark.parametrize("name", ["plan-review", "claudex-loop"])
+def test_skills_say_model_and_effort_are_handed_to_every_new_shell(name):
+    """Code review 2, DOD 2: the handover is written down next to the THREAD_ID one, so
+    the runner knows to carry MODEL and EFFORT and where they come from."""
+    text = " ".join(SKILLS[name].split())
+    assert "set `MODEL=<model>` and `EFFORT=<effort>`" in text, name
+    assert "claudex_roles.py --spec plan-review" in text, name
 
 
 @pytest.mark.skipif(BASH is None, reason="bash not available")
@@ -516,3 +619,25 @@ def test_each_check_block_runs_only_after_wrapper_exit_zero(tmp_path, name, need
     done = _run(tmp_path, head + f"WRAPPER_EXIT={wrapper_exit}\n" + block)
     assert not log.exists(), log.read_text(encoding="utf-8")
     assert done.returncode == 2, (done.returncode, done.stderr.decode())
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
+@pytest.mark.parametrize("name", ["code-review", "audit"])
+@pytest.mark.parametrize("which", ["first", "rerun"])
+@pytest.mark.parametrize("missing", ["EXPOSURE_MODEL", "EXPOSURE_EFFORT"])
+def test_exposure_launch_blocks_refuse_without_model_or_effort(tmp_path, name, which, missing):
+    """Gate 2, same class as DOD-2: every Bash call is a new shell, so the exposure launch
+    blocks demand the role's model and effort instead of passing empty values on."""
+    first, _check, rerun = _exposure_fences(name)
+    block = first if which == "first" else rerun
+    assert block.index(f': "${{{missing}:?') < block.index("codex_ro.py"), (name, which)
+    log = tmp_path / "calls.log"
+    _fake_wrapper(tmp_path, log)
+    (tmp_path / "s").mkdir()
+    head = (f'SCRATCH_DIR="{_posix(tmp_path / "s")}"\nSCRATCH="$SCRATCH_DIR"\nROUND=1\n'
+            'EXPOSURE_THREAD_ID=thr-1\nEXPOSURE_MODEL=gpt-x\nEXPOSURE_EFFORT=low\n'
+            f'unset {missing}\n')
+    done = _run(tmp_path, head + block)
+    assert done.returncode != 0
+    assert not log.exists(), log.read_text(encoding="utf-8")
+    assert missing in done.stderr.decode()

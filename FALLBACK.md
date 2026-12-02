@@ -258,6 +258,13 @@ Every fallback round is recorded as:
 ## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)
 ```
 
+An exposure round (`--attack-classes exposure`) sends more than plan text, and its heading
+says so:
+
+```markdown
+## Round <n> — <model> (via <reviewer>, fallback — exposure input only (exposed files, deployment config, diff), no repo access)
+```
+
 `scripts/fallback_review.py --append-log <LOG_FILE>` writes exactly this entry
 (header, status line with the plan hash, full critique) the moment the reply
 arrives — including **INVALID attempts**, labeled `INVALID ATTEMPT, does not
