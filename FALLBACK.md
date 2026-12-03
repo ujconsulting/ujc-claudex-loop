@@ -96,14 +96,34 @@ environment or a git-ignored `.env` (see [.env.example](./.env.example)):
 ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"   # plan and exposure rounds: always this file
 python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
 [ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
-: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
-: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 python -I -B "$ADAPTER" --list                    # what is configured
 python -I -B "$ADAPTER" --check                   # preflight all of it
+```
+
+Then run **exactly one** of the two review calls per attempt — both write the same
+`--out` and append to the same log, so running both makes two review rounds out of one.
+**Either** one profile (the first configured one):
+
+```bash
+ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"   # plan and exposure rounds: always this file
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
+[ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
     --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
     --log PLAN-REVIEW-LOG.md --round "$ROUND" --append-log PLAN-REVIEW-LOG.md \
     --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt"
+```
+
+**or** the whole chain (the next profile takes over when one fails):
+
+```bash
+ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"   # plan and exposure rounds: always this file
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
+[ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
+: "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
+: "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --chain --attack-classes plan \
     --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
     --log PLAN-REVIEW-LOG.md --round "$ROUND" --append-log PLAN-REVIEW-LOG.md \

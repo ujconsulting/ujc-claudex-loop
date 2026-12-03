@@ -19,6 +19,9 @@ this point cannot change what the hunt or the verifier judged (R3-3).
 - The copy is redacted (redact_payload) before any model sees it. MANIFEST.json hashes the
   REDACTED bytes (what a model saw); the original manifest hashes the original bytes and
   stays private, for coverage invalidation only (R4-5).
+- When the redaction is refused, the unredacted copy does not stay in the run directory:
+  it is moved (never deleted) to `<run parent>/quarantine/<run name>/input`, a folder
+  created exclusively; the error names that path, or both paths if the move failed.
 
 Messages are ASCII only.
 """
@@ -419,6 +422,28 @@ def manifest_bytes(manifest: dict) -> bytes:
     return (json.dumps(manifest, sort_keys=True, indent=1) + "\n").encode("utf-8")
 
 
+QUARANTINE_DIR = "quarantine"
+
+
+def _quarantine(run_dir: Path, input_dir: Path, base: Path | None) -> str:
+    """Move the not yet redacted copy out of the run directory; never delete it.
+
+    Target: `<parent of the run>/quarantine/<run name>/input`. The per-run folder is
+    created exclusively (mode 0o700, through hunt_io) and is therefore new and empty, so
+    the rename can neither overwrite nor merge into anything; an existing folder of that
+    name is refused. os.rename stays on the same file system and moves a link as a link.
+    Returns the sentence for the error message (ASCII)."""
+    target = Path(run_dir).parent / QUARANTINE_DIR / Path(run_dir).name
+    try:
+        holder = hunt_io.ensure_dirs(Path(run_dir).parent / QUARANTINE_DIR, base=base)
+        target = hunt_io.make_dir(holder, Path(run_dir).name, base=base)
+        os.rename(input_dir, target / "input")
+    except (hunt_io.HuntIOError, OSError) as exc:
+        return (f"UNREDACTED data was left in {input_dir}: moving it to quarantine {target} "
+                f"failed ({exc}); remove or secure it by hand")
+    return f"the unredacted copy was moved to quarantine {target / 'input'}, not deleted"
+
+
 def build_snapshot(repo: Path, run_dir: Path, excludes: list[str] | None = None,
                    deadline: float = WORKER_DEADLINE, *, private_dir: Path,
                    base: Path | None = None) -> Snapshot:
@@ -451,7 +476,7 @@ def build_snapshot(repo: Path, run_dir: Path, excludes: list[str] | None = None,
     try:
         redaction = redact_payload.redact_tree(input_dir, repo_root=repo)
     except redact_payload.RedactError as exc:
-        raise SnapshotError(f"redaction refused: {exc}") from exc
+        raise SnapshotError(f"redaction refused: {exc}; {_quarantine(run_dir, input_dir, base)}") from exc
     manifest = {"files": _hash_tree(input_dir), "refused": dict(sorted(refused.items()))}
     if set(manifest["files"]) != set(original):
         raise SnapshotError("snapshot files differ from what the worker reported")

@@ -343,10 +343,18 @@ def test_real_adapter_with_a_held_log_lock_writes_nothing_then_runs_again(tmp_pa
 
 def test_real_adapter_aborting_before_the_entry_writes_none(tmp_path, stub):
     _Stub.routes = {"one": (200, exposure())}
-    outside = Path.home() / "claudex-t29a-not-allowed.md"
+    # The allowed roots are the repo (found from cwd by its .git marker) and the scratch dir
+    # (tmp_path). The plan exists, so the refusal is about where it lies, not that it is
+    # missing; and it lies in a sibling of tmp_path, never in the real home directory.
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    sibling = tmp_path.parent / f"{tmp_path.name}-outside"
+    sibling.mkdir()
+    outside = sibling / "claudex-t29a-not-allowed.md"
+    outside.write_text("plan outside the allowed roots\n", encoding="utf-8")
     argv = [sys.executable, "-I", "-B", str(ADAPTER), "--attack-classes", "plan",
             "--plan", str(outside), "--append-log", str(tmp_path / "LOG.md")]
-    done = subprocess.run(argv, cwd=tmp_path, env=_env(tmp_path, stub.server_port, ["one"]),
+    done = subprocess.run(argv, cwd=repo, env=_env(tmp_path, stub.server_port, ["one"]),
                           capture_output=True, timeout=60)
     # Gate recheck-1 QUALITY-1: a confined-input refusal is exit 2, not SystemExit's 1.
     assert done.returncode == 2 and done.stdout == b"DECISION: no-review\n"

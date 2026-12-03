@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.9.1 — 2026-12-03
+
+Follow-up to a CodeRabbit CLI review of `326aebb..94fcb5c` (19 findings; the edge cases went to T33, the rest are
+fixed here, each closed gap with a test that was red first).
+
+- **Fresh-shell guards everywhere a skill launches a review.** The `code-review` exposure launch, rerun and fallback
+  blocks and the `audit` exposure blocks refuse to run without `SCRATCH_DIR`/`SCRATCH`, `ROUND`, `ATTEMPT` and `LOG_FILE`
+  instead of writing to `/exposure-decision-r-a.txt` at the filesystem root; the plan fallback block
+  (`plan-review`, `claudex-loop`, byte-identical) also requires `LOG_FILE`.
+- **A recheck after fixes has its own block.** `code-review` gained the marked `claudex-exposure-recheck` block: it
+  resumes `EXPOSURE_THREAD_ID` as attempt 1 of a new round with its own prompt file. Before, the only block with
+  `--resume` was the format rerun (attempt 2), so a recheck either opened a fresh session or used up the rerun.
+- **`audit` names `EXPOSURE: INCOMPLETE`.** Description and instructions now say a component without a valid exposure
+  verdict (no rerun, or an invalid one) stands as `INCOMPLETE` and counts as not reviewed.
+- **FALLBACK.md:** the two example review calls are separate blocks marked "either / or". The old block ran both, which
+  meant two review runs and two log entries.
+- **Security hunt: quarantine instead of a leftover.** When redaction fails (no trusted `gitleaks`, a non-UTF-8 file),
+  `hunt_snapshot.py` moves the unredacted copy from `<run>/input` into an exclusively created
+  `quarantine/<run>/input` (0o700 on POSIX) and names the path in the error. It never deletes anything and never writes
+  into an existing target. Other abort paths of the snapshot worker are tracked in T33.
+- **Sharper tests:** staging fixtures get their own `.git`; status lines are counted per source; the hunt judge test
+  matches `gitleaks exited 2`; the "outside the allowed roots" test uses a sibling directory instead of the home folder.
+
 ## 2.9.0 — 2026-11-27
 
 Ten attack classes AC1–AC10 in the exposure pass, the plan review and the plan frame, with a

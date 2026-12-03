@@ -457,6 +457,8 @@ Mechanics as Step 2, with the model and effort the resolver printed:
 ```bash
 ATTEMPT=1   # per round: 1, and 2 only for the one format rerun below
 # Every Bash call is a new shell: hand over the model= and effort= of `claudex_roles.py --spec exposure-review`.
+: "${SCRATCH_DIR:?set SCRATCH_DIR to the scratch folder of this review}"
+: "${ROUND:?set ROUND to this exposure round number}"
 : "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
 : "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
@@ -553,6 +555,8 @@ Log the check output with the report. Then, by `DECISION`:
   ATTEMPT=2
   # An empty id makes the wrapper open a FRESH session instead of resuming this one.
   : "${EXPOSURE_THREAD_ID:?set EXPOSURE_THREAD_ID to the THREAD_ID attempt 1 printed}"
+  : "${SCRATCH_DIR:?set SCRATCH_DIR to the scratch folder of this review}"
+  : "${ROUND:?set ROUND to the round number of the attempt this rerun repeats}"
   : "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
   : "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
   python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$EXPOSURE_THREAD_ID" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
@@ -566,7 +570,25 @@ Log the check output with the report. Then, by `DECISION`:
   did not run; the user decides.
 
 Rechecks after fixes resume this session, once per `MAX_RECHECK`; every recheck is a new
-`ROUND` with `ATTEMPT=1` and goes through the same check and decision.
+`ROUND` with `ATTEMPT=1` and goes through the same check and decision. Write the recheck
+prompt (the fixes since the last round, then the complete report again with the closing
+block exactly as specified) to `exposure-recheck-prompt-r$ROUND.txt` of the new round and
+start it with this block, never with the format-rerun block above:
+
+<!-- claudex-exposure-recheck:begin -->
+```bash
+ATTEMPT=1   # a recheck is attempt 1 of a new round; its format rerun is the rerun block above
+# An empty id makes the wrapper open a FRESH session instead of resuming this one.
+: "${EXPOSURE_THREAD_ID:?set EXPOSURE_THREAD_ID to the THREAD_ID of this exposure session}"
+: "${SCRATCH_DIR:?set SCRATCH_DIR to the scratch folder of this review}"
+: "${ROUND:?set ROUND to the new round number of this recheck}"
+: "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
+: "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
+python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$EXPOSURE_THREAD_ID" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
+  --prompt-file "$SCRATCH_DIR/exposure-recheck-prompt-r$ROUND.txt" \
+  --out-file "$SCRATCH_DIR/exposure-r$ROUND-a$ATTEMPT.txt" --err-file "$SCRATCH_DIR/exposure-stderr-r$ROUND-a$ATTEMPT.txt"
+```
+<!-- claudex-exposure-recheck:end -->
 
 ### Step 2c — Third reviewer (OFF unless asked for)
 
@@ -787,6 +809,10 @@ gate, and leave the marker on `pending`.
      ```bash
      # Exposure rounds never start a repo copy of the adapter (plan T29a, B.7): the adapter is
      # the plugin file, run isolated, and only when adapter-check lets it.
+     : "${SCRATCH_DIR:?set SCRATCH_DIR to the scratch folder of this review}"
+     : "${ROUND:?set ROUND to the round number of the attempt this fallback replaces}"
+     : "${ATTEMPT:?set ATTEMPT to the attempt number this fallback replaces}"
+     : "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
      ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"
      python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
      DECISION_SOURCE=adapter

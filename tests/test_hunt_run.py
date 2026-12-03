@@ -150,7 +150,8 @@ def test_a_failing_scanner_aborts_and_writes_nothing(run, monkeypatch):
     def broken(directory, work_dir=None, *, repo_root):
         raise redact_payload.RedactError("gitleaks exited 2")
     monkeypatch.setattr(redact_payload, "gitleaks_scan", broken)
-    with pytest.raises(hr.HuntError):
+    # the scanner's own failure, not some other refusal on the way, must be what stopped it
+    with pytest.raises(hr.HuntError, match="gitleaks exited 2"):
         hr.judge(run, "R-1", _answer(run), exit_code=0)
     assert run.ledger_path.read_bytes() == before
 

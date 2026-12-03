@@ -404,6 +404,7 @@ The fallback round, when the user picked it:
 # plugin file, run isolated, and only when adapter-check lets it.
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
+: "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
 ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"
 python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
 DECISION_SOURCE=adapter

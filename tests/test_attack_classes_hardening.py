@@ -300,6 +300,9 @@ def _stage(tmp_path, src, dst, scratch):
 @pytest.fixture
 def staging(tmp_path):
     (tmp_path / "repo").mkdir()
+    # a real repo root: stage-plan resolves the repo from cwd, and without the marker a
+    # parent checkout (or none) would decide which roots are allowed
+    (tmp_path / "repo" / ".git").mkdir()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     return scratch
@@ -828,15 +831,19 @@ def test_confined_read_matches_the_root_regardless_of_case_on_windows(confined):
 # --- R3 finding 1: heads and verdicts are checked on what the provider sent ----------
 
 def _status_lines(adapter):
-    """The status of the log entry and of the review file's header."""
+    """The status of the log entry and of the review file's header: exactly one per source,
+    so two lines in one file and none in the other cannot pass as "two status lines", and an
+    empty result cannot make an `all(...)` check pass vacuously."""
     log = [ln for ln in adapter.log().splitlines() if ln.startswith("_Status:")]
     out = (adapter.tmp / "out.txt").read_text(encoding="utf-8").splitlines()
-    return log + [ln for ln in out if ln.startswith("# Status:")]
+    head = [ln for ln in out if ln.startswith("# Status:")]
+    assert len(log) == 1, ("log", log)
+    assert len(head) == 1, ("out", head)
+    return log + head
 
 
 def _assert_status_matches(adapter, decision):
     lines = _status_lines(adapter)
-    assert len(lines) == 2, lines
     for ln in lines:
         assert "INVALID" in ln and "COVERAGE: COMPLETE" not in ln, ln
         if decision == "unsafe":

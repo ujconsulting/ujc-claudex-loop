@@ -451,3 +451,49 @@ def test_an_enumeration_that_stops_on_an_error_is_unknown(monkeypatch):
     assert hs.descendants(4242) is None
     monkeypatch.setattr(hs.ctypes, "get_last_error", lambda: hs.ERROR_NO_MORE_FILES)
     assert hs.descendants(4242) == []
+
+
+# --- CR 12: a refused redaction leaves no unredacted copy in the run directory ---------
+
+def _refuse_redaction(monkeypatch):
+    def refused(directory, *a, **k):
+        raise redact_payload.RedactError("gitleaks exited 2")
+    monkeypatch.setattr(redact_payload, "redact_tree", refused)
+
+
+def test_a_refused_redaction_moves_the_unredacted_copy_to_quarantine(repo, tmp_path, monkeypatch):
+    """The copy under run/input is not redacted yet when the scanner fails. It used to stay
+    there, next to everything a later step reads; now it is moved, not deleted, to a
+    private quarantine folder beside the run, and the message says where."""
+    _refuse_redaction(monkeypatch)
+    with pytest.raises(hs.SnapshotError) as caught:
+        _build(repo, tmp_path)
+    msg = str(caught.value)
+    assert not (tmp_path / "run" / "input").exists()
+    moved = tmp_path / "quarantine" / "run" / "input"
+    assert (moved / "app.py").read_text(encoding="utf-8") == "def f(x):\n    return x\n"
+    assert TOKEN in (moved / "sub" / "db.py").read_text(encoding="utf-8")  # unredacted, kept
+    assert "gitleaks exited 2" in msg and str(moved) in msg and "quarantine" in msg
+    assert msg.isascii()
+    if not WINDOWS:
+        import stat
+        assert stat.S_IMODE(os.stat(moved.parent).st_mode) == 0o700
+
+
+def test_quarantine_never_writes_into_an_existing_target(repo, tmp_path, monkeypatch):
+    """A quarantine folder of the same name already exists: nothing is overwritten or
+    merged, the copy stays where it is, and the message names both paths and says that
+    unredacted data was left behind."""
+    _refuse_redaction(monkeypatch)
+    taken = tmp_path / "quarantine" / "run"
+    taken.mkdir(parents=True)
+    (taken / "keep.txt").write_text("earlier\n", encoding="utf-8")
+    with pytest.raises(hs.SnapshotError) as caught:
+        _build(repo, tmp_path)
+    msg = str(caught.value)
+    assert sorted(p.name for p in taken.iterdir()) == ["keep.txt"]
+    assert (taken / "keep.txt").read_text(encoding="utf-8") == "earlier\n"
+    left = tmp_path / "run" / "input"
+    assert (left / "app.py").is_file()
+    assert str(left) in msg and str(taken) in msg
+    assert "UNREDACTED" in msg and msg.isascii()

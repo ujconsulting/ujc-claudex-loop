@@ -243,7 +243,10 @@ def test_cold_read_starts_only_on_the_approving_rounds_sent_copy(tmp_path, round
 
 
 def _exposure_fences(name):
-    first = _fence_with(name, "ATTEMPT=1", "codex_ro.py")
+    # The recheck block (code-review) also starts with ATTEMPT=1, but resumes the session.
+    firsts = [f for f in fences(name) if "ATTEMPT=1" in f and "codex_ro.py" in f and "--resume" not in f]
+    assert len(firsts) == 1, (name, len(firsts))
+    first = firsts[0]
     check = _fence_with(name, "check --mode exposure")
     rerun = _fence_with(name, "ATTEMPT=2", "codex_ro.py")
     # audit's <component> is a placeholder the runner fills in (and `<>` is no Windows name)
@@ -641,3 +644,124 @@ def test_exposure_launch_blocks_refuse_without_model_or_effort(tmp_path, name, w
     assert done.returncode != 0
     assert not log.exists(), log.read_text(encoding="utf-8")
     assert missing in done.stderr.decode()
+
+
+# --- CodeRabbit follow-up (2.9.0): recheck block and the missing handoff guards --------
+
+def _recheck_fence():
+    return _fence_with("code-review", "exposure-recheck-prompt-r$ROUND.txt", "codex_ro.py")
+
+
+# Every exposure launch block is a new shell: each value it interpolates is demanded, so a
+# missing one stops the block instead of writing to `/exposure-r-a1.txt`.
+LAUNCH_BLOCKS = [
+    ("code-review", "first", ("EXPOSURE_MODEL", "EXPOSURE_EFFORT", "ROUND", "SCRATCH_DIR")),
+    ("code-review", "rerun", ("EXPOSURE_THREAD_ID", "EXPOSURE_MODEL", "EXPOSURE_EFFORT", "ROUND", "SCRATCH_DIR")),
+    ("code-review", "recheck", ("EXPOSURE_THREAD_ID", "EXPOSURE_MODEL", "EXPOSURE_EFFORT", "ROUND", "SCRATCH_DIR")),
+    ("audit", "first", ("EXPOSURE_MODEL", "EXPOSURE_EFFORT", "SCRATCH")),
+    ("audit", "rerun", ("EXPOSURE_THREAD_ID", "EXPOSURE_MODEL", "EXPOSURE_EFFORT", "SCRATCH")),
+]
+
+
+def _launch_block(name, which):
+    if which == "recheck":
+        return _recheck_fence()
+    first, _check, rerun = _exposure_fences(name)
+    return first if which == "first" else rerun
+
+
+def _launch_head(tmp_path):
+    (tmp_path / "s").mkdir(exist_ok=True)
+    return (f'SCRATCH_DIR="{_posix(tmp_path / "s")}"\nSCRATCH="$SCRATCH_DIR"\nROUND=2\n'
+            'EXPOSURE_THREAD_ID=thr-1\nEXPOSURE_MODEL=gpt-x\nEXPOSURE_EFFORT=low\n')
+
+
+def test_code_review_has_a_marked_recheck_block():
+    """CR 13: the prose promised a recheck that resumes the session with ATTEMPT=1, but the
+    only resuming block was the format rerun (ATTEMPT=2, exposure-rerun-r$ROUND.txt)."""
+    block = _recheck_fence()
+    assert "ATTEMPT=1" in block and "ATTEMPT=2" not in block
+    assert '--resume "$EXPOSURE_THREAD_ID"' in block
+    assert "exposure-rerun-r$ROUND.txt" not in block
+    text = SKILLS["code-review"]
+    assert "<!-- claudex-exposure-recheck:begin -->" in text
+    assert "<!-- claudex-exposure-recheck:end -->" in text
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
+def test_recheck_block_resumes_the_session_as_attempt_one_of_a_new_round(tmp_path):
+    log = tmp_path / "calls.log"
+    _fake_wrapper(tmp_path, log)
+    done = _run(tmp_path, _launch_head(tmp_path) + _recheck_fence())
+    assert done.returncode == 0, done.stderr.decode()
+    parts = log.read_text(encoding="utf-8").split()
+    assert parts[0] == "WRAPPER"
+
+    def flag(f):
+        return parts[parts.index(f) + 1]
+    assert flag("--resume") == "thr-1"
+    assert flag("--out-file").endswith("/s/exposure-r2-a1.txt")
+    assert flag("--prompt-file").endswith("/s/exposure-recheck-prompt-r2.txt")
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
+@pytest.mark.parametrize("name, which, needed", LAUNCH_BLOCKS, ids=[f"{c[0]}-{c[1]}" for c in LAUNCH_BLOCKS])
+def test_each_exposure_launch_block_refuses_every_missing_handoff(tmp_path, name, which, needed):
+    """CR 14: Step 2b's wrapper block interpolated ROUND and SCRATCH_DIR without a guard."""
+    block = _launch_block(name, which).replace("<component>", "web")
+    log = tmp_path / "calls.log"
+    _fake_wrapper(tmp_path, log)
+    head = _launch_head(tmp_path)
+    done = _run(tmp_path, head + block)
+    assert log.exists() and "WRAPPER" in log.read_text(encoding="utf-8"), done.stderr.decode()
+    log.unlink()
+    for var in needed:
+        assert block.index(f': "${{{var}:?') < block.index("codex_ro.py"), (name, which, var)
+        done = _run(tmp_path, head + f"unset {var}\n" + block)
+        assert done.returncode != 0, (name, which, var)
+        assert not log.exists(), (var, log.read_text(encoding="utf-8"))
+        assert var in done.stderr.decode(), (name, which, var)
+
+
+def _marked_block(name, marker):
+    m = re.search(rf"<!-- {marker}:begin -->\s*```bash\n(.*?)```\s*<!-- {marker}:end -->", SKILLS[name], re.S)
+    assert m, (name, marker)
+    return m.group(1)
+
+
+@pytest.mark.skipif(BASH is None, reason="bash not available")
+@pytest.mark.parametrize("name, marker, needed", [
+    ("code-review", "claudex-exposure-fallback", ("SCRATCH_DIR", "ROUND", "ATTEMPT", "LOG_FILE")),
+    ("plan-review", "claudex-plan-fallback", ("PLAN_RUN_DIR", "ROUND", "LOG_FILE")),
+    ("claudex-loop", "claudex-plan-fallback", ("PLAN_RUN_DIR", "ROUND", "LOG_FILE")),
+])
+def test_fallback_blocks_refuse_every_missing_handoff(tmp_path, name, marker, needed):
+    """CR 14: the fallback blocks wrote to `$SCRATCH_DIR/...-r$ROUND-a$ATTEMPT` and appended
+    to `$LOG_FILE` without demanding all of them; an unset LOG_FILE handed the adapter an
+    empty log path. Without one of them nothing starts, not even adapter-check."""
+    block = _marked_block(name, marker)
+    log = tmp_path / "calls.log"
+    plugin = _fake_plugin(tmp_path, log)
+    (tmp_path / "s").mkdir()
+    head = (f'SCRATCH_DIR="{_posix(tmp_path / "s")}"\nPLAN_RUN_DIR="$SCRATCH_DIR"\nROUND=1\nATTEMPT=1\n'
+            f'LOG_FILE="$SCRATCH_DIR/LOG.md"\nTARGET="{_posix(tmp_path)}"\n'
+            f'CLAUDE_PLUGIN_ROOT="{_posix(plugin)}"\n')
+    done = _run(tmp_path, head + block)
+    assert log.exists() and "adapter-check" in log.read_text(encoding="utf-8"), done.stderr.decode()
+    log.unlink()
+    for var in needed:
+        done = _run(tmp_path, head + f"unset {var}\n" + block)
+        assert done.returncode != 0, (name, var)
+        assert not log.exists(), (var, log.read_text(encoding="utf-8"))
+        assert var in done.stderr.decode(), (name, var)
+
+
+def test_audit_names_the_incomplete_exposure_outcome():
+    """CR 8: the description promised only SAFE/UNSAFE, and an invalid answer could be
+    "reported" without saying what the component then stands as."""
+    head = SKILLS["audit"].split("\n---", 1)[0]
+    assert "`EXPOSURE: INCOMPLETE`" in head and "not reviewed" in head
+    flat = " ".join(SKILLS["audit"].split())
+    assert "rerun or report it" not in flat
+    assert ("When the rerun does not happen, or is invalid again, the component stands as "
+            "`EXPOSURE: INCOMPLETE`") in flat

@@ -1,6 +1,6 @@
 ---
 name: audit
-description: "First-pass review of a codebase nobody ever reviewed — no diff, no plan, no baseline. Slices the repo into reviewable pieces, runs the deterministic tooling first, then has a fresh read-only session judge each slice on quality, security, docs, tests and conformance to the repo's own documented rules. Produces a prioritised baseline file so every later review only has to look at the delta instead of re-raising the same debt. Use when the user says \"/audit\", \"initial code review\", \"nobody ever reviewed this\", \"audit this repo\", \"wie steht es um die Codequalitaet\", \"Sicherheitsluecken finden\", or when onboarding an inherited codebase. NOT for reviewing a change — that is code-review, which is anchored to a diff and a plan. Every component reachable from outside the machine — ports, proxy hosts, tunnels, webhooks, public DNS — additionally gets its own exposure session on the `exposure-review` role (stronger model, bounded effort, default gpt-6.1-sol/high, its own role entry) with a per-component verdict `EXPOSURE: SAFE/UNSAFE` recorded in the baseline. NOT a penetration test and NOT a substitute for a real security process on high-stakes code."
+description: "First-pass review of a codebase nobody ever reviewed — no diff, no plan, no baseline. Slices the repo into reviewable pieces, runs the deterministic tooling first, then has a fresh read-only session judge each slice on quality, security, docs, tests and conformance to the repo's own documented rules. Produces a prioritised baseline file so every later review only has to look at the delta instead of re-raising the same debt. Use when the user says \"/audit\", \"initial code review\", \"nobody ever reviewed this\", \"audit this repo\", \"wie steht es um die Codequalitaet\", \"Sicherheitsluecken finden\", or when onboarding an inherited codebase. NOT for reviewing a change — that is code-review, which is anchored to a diff and a plan. Every component reachable from outside the machine — ports, proxy hosts, tunnels, webhooks, public DNS — additionally gets its own exposure session on the `exposure-review` role (stronger model, bounded effort, default gpt-6.1-sol/high, its own role entry) with a per-component verdict `EXPOSURE: SAFE/UNSAFE` recorded in the baseline, or `EXPOSURE: INCOMPLETE` when no valid verdict came back (the component then counts as not reviewed). NOT a penetration test and NOT a substitute for a real security process on high-stakes code."
 ---
 
 # Audit — the first pass over code nobody reviewed
@@ -376,6 +376,7 @@ what lets a stronger model run at medium effort inside the ceiling.
 ```bash
 ATTEMPT=1   # 2 only for the one format rerun below
 # Every Bash call is a new shell: hand over the model= and effort= of `claudex_roles.py --spec exposure-review`.
+: "${SCRATCH:?set SCRATCH to the scratch folder of this audit}"
 : "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
 : "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \
@@ -389,8 +390,10 @@ rerun below resumes exactly that session. The audit's exposure pass has **no** f
 reviewer: when Codex cannot run it, the component stands as `EXPOSURE: INCOMPLETE`.
 Log each as `## Exposure — <component> — <model>/<effort>` + report verbatim. Wrapper exit 3
 (blind) or exit 4 (the read-only sandbox was not applied — `#   applied:` line; check
-`git status`) is no exposure verdict: log it as INVALID and rerun or report it; so are
-exit 1, 124 and an empty answer file.
+`git status`) is no exposure verdict: log it as INVALID and rerun it once; so are
+exit 1, 124 and an empty answer file. When the rerun does not happen, or is invalid again,
+the component stands as `EXPOSURE: INCOMPLETE` (not reviewed, never `SAFE`) and that goes
+into the report.
 
 **The verdict comes from the coverage check.** After a wrapper exit 0, check exactly this
 attempt's answer file (form, not truth: every attack class answered, no contradiction with
@@ -464,6 +467,7 @@ judged alone with `--attempt 2` (its check is a new call started with `ATTEMPT=2
 ATTEMPT=2
 # An empty id makes the wrapper open a FRESH session instead of resuming this one.
 : "${EXPOSURE_THREAD_ID:?set EXPOSURE_THREAD_ID to the THREAD_ID attempt 1 printed}"
+: "${SCRATCH:?set SCRATCH to the scratch folder of this audit}"
 : "${EXPOSURE_MODEL:?set EXPOSURE_MODEL to the model= value of claudex_roles.py --spec exposure-review}"
 : "${EXPOSURE_EFFORT:?set EXPOSURE_EFFORT to the effort= value of claudex_roles.py --spec exposure-review}"
 python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$EXPOSURE_THREAD_ID" --model "$EXPOSURE_MODEL" --effort "$EXPOSURE_EFFORT" \

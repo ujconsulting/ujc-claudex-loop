@@ -66,9 +66,34 @@ def test_wrapper_example_returns_the_refusal_status(tmp_path, wrapper_exit, want
     assert done.returncode == want, done.stdout.decode() + done.stderr.decode()
 
 
+def _adapter_fences() -> list[str]:
+    return [f for f in FENCES if "--attack-classes plan" in f]
+
+
+def test_adapter_examples_are_alternatives_with_one_review_call_each():
+    """CR 1: one block held both calls (single profile, then --chain) with the same --out
+    and --append-log; running it as written made two review rounds out of one attempt."""
+    blocks = _adapter_fences()
+    assert len(blocks) == 2, len(blocks)
+    calls = []
+    for block in blocks:
+        mine = [c for c in _commands(block) if "--attack-classes" in c]
+        assert len(mine) == 1, mine
+        calls.append(mine[0])
+        # each alternative runs on its own: adapter gate and handoff guards included
+        assert 'adapter-check --repo "$TARGET" || ADAPTER=' in block
+        assert "${PLAN_RUN_DIR:?" in block and "${ROUND:?" in block
+        assert block.index("adapter-check") < block.index("--attack-classes")
+    assert ["--chain" in c for c in calls] == [False, True]
+    between = TEXT[TEXT.index(blocks[0]) + len(blocks[0]):TEXT.index(blocks[1])]
+    before = TEXT[:TEXT.index(blocks[0])]
+    lead_in = before[before.rindex("```\n"):]   # the prose since the previous fence
+    assert "**or**" in between
+    assert "exactly one" in " ".join(lead_in.split()) and "**Either**" in lead_in
+
+
 def test_adapter_examples_carry_scratch_allowance_round_and_run_dir():
-    block = _fence('--attack-classes plan')
-    calls = [c for c in _commands(block) if "--attack-classes plan" in c]
+    calls = [c for block in _adapter_fences() for c in _commands(block) if "--attack-classes plan" in c]
     assert len(calls) == 2 and any("--chain" in c for c in calls)
     for call in calls:
         assert call.startswith('CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER"'), call
