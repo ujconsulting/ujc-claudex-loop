@@ -1,5 +1,99 @@
 # Changelog
 
+## 2.10.0 — 2026-12-04
+
+Wrapper 2.8.0 and a fallback adapter that trusts only the user's own files (tasks T16/CLAUDEX-147,
+T28/CLAUDEX-190, T27/CLAUDEX-186; plan `docs/plans/2026-12-02-wrapper-egress-allowlists`, eight Codex rounds,
+stopped under the project's round rule with the open points cut down by the client). Threat model: the user
+account, its profile and the process environment are trusted; everything in the repository under review, and
+every text the agent reads from it, is not.
+
+### Breaking for users of the fallback chain -- read before updating
+
+- Reviewer profiles are read **only** from `~/.claudex/fallback.env`. A repo `.env` and `CLAUDEX_REVIEWER_*`
+  variables in the environment are ignored (with a `NOTE:`). Move your profiles there; keys stay in the
+  environment and are named by `API_KEY_ENV`, an inline `API_KEY` still stops the run.
+- A remote host is released **only** in `~/.claudex/allowed_egress.yaml`. `CLAUDEX_EGRESS_ALLOW`,
+  `CLAUDEX_EGRESS_ALLOWLIST` and every `config/allowed_egress.yaml` from the review root up to the filesystem
+  root can only narrow that list. The file is read by a strict stdlib parser in exactly the documented form;
+  other indentation, end-of-line comments, flow mappings, anchors and the like are refused with file and line.
+  PyYAML is no longer needed for it -- under the plugin's `python -I` a user-site PyYAML was never visible.
+- Every request is scanned with gitleaks (plugin rules `config/gitleaks.toml`) before it is sent. No gitleaks,
+  a finding or an unreadable report means nothing is sent; only a profile with `LOCAL_ONLY=1` **and** a
+  verified loopback target skips the scan.
+- `--review-root` is mandatory in every adapter mode except `--list` and for `attack_classes.py stage-plan`;
+  the adapter must run from that directory (`env -C "$TARGET"`, GNU env). `--out` goes to
+  `<root>/.claudex-tmp/` or the scratch dir, `--append-log` must be named `*log.md`, hard-linked inputs are
+  refused.
+- The wrapper accepts `-c model_verbosity=<low|medium|high>` and nothing else (exit 2, before Codex starts).
+
+### Wrapper `codex_ro.py` 2.8.0
+
+- `-c` by allowlist instead of denylist: only `model_verbosity`, checked for form, value and duplicates and
+  passed on in one canonical spelling, on exec and resume alike. `notify`, providers, base URLs, hooks,
+  profiles and lookalike keys no longer reach Codex.
+- Write targets (`--out-file`, `--err-file`, the event stream) only in `<repo>/.claudex-tmp/` (a real directory
+  checked by `lstat`, never a link or junction), the temp dir and, on POSIX, `CLAUDEX_SCRATCH_DIR`. Never
+  elsewhere in the repo (checked by identity, not only by path text), never a policy file, never the prompt
+  file. `_is_private_dir` requires every ancestor to belong to root or the user.
+- `gpt-6.2-sol` needs codex-cli >= 0.172.0 (`MODEL_MIN_CLI`); below that the wrapper refuses before Codex starts,
+  like for the other measured models.
+- Codex is searched only on trusted PATH entries (never the working directory or the repo, compared by
+  identity); on Windows `node.exe`/`codex.exe` must be PE files and `codex.cmd` is only located, never
+  started; `codex.js` is checked by its real path.
+
+### Fallback adapter
+
+- Profiles, egress and parser as above; `--reviewer` only from the configured chain; `BASE_URL` without user
+  info, query or fragment; egress is re-checked inside `run_review`, a revoked host ends that reviewer.
+- `lms` (model autoload) only by an absolute path from the trusted search, with
+  `NoDefaultCurrentDirectoryInExePath=1`.
+- The minimum number of findings is 3 and can only be raised (`CLAUDEX_FALLBACK_MIN_FINDINGS`,
+  `--min-findings`).
+
+### Review packages and skills
+
+- New `scripts/review_package.py`: the diff for the review gates without the repo's drivers (`--no-ext-diff
+  --no-textconv`, no hooks, no replace refs, `GIT_*` dropped, blobs classified from a bounded prefix, released
+  paths rendered with `--text` so repo attributes cannot withhold a hunk); credential-like names are listed as
+  excluded, binaries and submodules as metadata only. `code-review` and `audit` use it; exposure inputs come
+  only from `stage-plan` copies in a per-run folder.
+- All skills call the adapter, `stage-plan` and the quota reader through `${CLAUDE_PLUGIN_ROOT}` with
+  `python -I -B`, from the review root, with `--review-root "$TARGET"`. `setup` no longer creates
+  `tools/fallback_review.py` or `tools/codex_usage.py` and describes the two files in `~/.claudex/`.
+- CI: the `secrets` job installs a pinned, checksum-verified gitleaks and runs the adapter's scan tests with
+  `CLAUDEX_REQUIRE_GITLEAKS=1`. `config/fallback_adapter_releases.txt` lists the adapters of 2.9.0 and 2.9.1.
+
+### After the post-build inspection (Codex, round 1: 22 findings, 21 accepted)
+
+- `review_package.py` pins base and target once as tree ids (listed under `=== TREES ===`) and builds raw diff,
+  blob classification and patch from them; `--expect-tree <id>` (with `--staged`) refuses when the index moved after
+  the gate recorded it, and `code-review` passes `--expect-tree "$GATE_TREE"`. A kept path no longer pulls in an
+  excluded descendant (explicit excludes plus a check of every `diff --git` header). Replace refs are off for every
+  git call (`--no-replace-objects`, `core.useReplaceRefs=false`, `GIT_NO_REPLACE_OBJECTS=1`), so `refs/replace` in
+  the reviewed repo cannot change what is classified or sent. Blob type and size come from `--batch-check`; each
+  blob is classified from a bounded prefix (at most 8000 bytes, its own `cat-file blob` process, killed after the
+  prefix or the deadline), so a small patch to a large text file stays in the package; every git call has a
+  deadline and a failed, short or timed-out read means `no-review`.
+- `code-review`: the DoD/docs/tests fallback sends a pure grading brief as `--system-file` (no spec, no diff); all
+  repository content reaches the provider only through the package. Exposure system prompts and scanner reports
+  (gitleaks, grype, hadolint) live in the run folder and go into the package as `stage-plan` copies; decision and
+  package files are created exclusively (`set -C`), a prepared link is refused.
+- Adapter: write targets with a `..` segment are refused and locks, deletes and writes use only the checked path
+  (also `stage-plan --to`); the trusted program search for `lms` and gitleaks also excludes the enclosing checkout --
+  the OUTERMOST directory with a `.git` entry above the review root, so an inner marker cannot shrink the boundary
+  (a versioned home directory therefore hides `lms`/gitleaks installed below it: nothing starts, the reviewer is
+  skipped);
+  an open failure after a policy file passed its checks is `AllowlistUnreadable`; a set but empty
+  `CLAUDEX_EGRESS_ALLOW` narrows to nothing; `LOCAL_ONLY` waives the scan only for exactly `1`; scan hits name the
+  input (`--log`, `--plan`, `--system-file`) and its own line.
+- Wrapper: the shown key of a refused `-c` stays within 80 characters including the ellipsis.
+
+**Tests:** every closed gap has a test that was red first; existing tests that wrote into the repo, relied on
+`shutil.which`, a repo `.env` or an environment release were moved to throwaway homes, `.claudex-tmp/` and
+stubbed scanners -- none by loosening a rule. `tests/test_autoload.py` now blocks every real process and HTTP
+call, so it can no longer start the real `lms` on a machine with LM Studio installed.
+
 ## 2.9.1 — 2026-12-03
 
 Follow-up to a CodeRabbit CLI review of `326aebb..94fcb5c` (19 findings; the edge cases went to T33, the rest are

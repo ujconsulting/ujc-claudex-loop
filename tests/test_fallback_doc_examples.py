@@ -96,7 +96,9 @@ def test_adapter_examples_carry_scratch_allowance_round_and_run_dir():
     calls = [c for block in _adapter_fences() for c in _commands(block) if "--attack-classes plan" in c]
     assert len(calls) == 2 and any("--chain" in c for c in calls)
     for call in calls:
-        assert call.startswith('CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER"'), call
+        # 2.10.0 (plan H.4): run from the review root and name it.
+        assert call.startswith('env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER"'), call
+        assert '--review-root "$TARGET"' in call, call
         assert '--round "$ROUND"' in call, call
         assert '--plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md"' in call, call
         assert '--out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt"' in call, call

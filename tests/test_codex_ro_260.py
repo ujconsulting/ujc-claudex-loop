@@ -67,10 +67,17 @@ PIN_RECORDED_MODEL = unittest.mock.patch.object(codex_ro, "DEFAULT_MODEL", "gpt-
 
 
 class _Dir:
+    # A repo marker of its own, so a stray `.git` above the temp dir (found in WSL:
+    # /tmp/.git) cannot become the repo root and decide the result. A class that builds
+    # its own git layout on purpose sets this to False.
+    GIT_MARKER = True
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
+        if self.GIT_MARKER:
+            (self.dir / ".git").mkdir()
 
     def write(self, name, text):
         path = self.dir / name
@@ -356,7 +363,7 @@ class MeasuredVersionTests(unittest.TestCase):
         self.assertNotIn("@openai/codex@latest", source)
 
     def test_version_and_defaults(self):
-        self.assertEqual(codex_ro.WRAPPER_VERSION, "2.7.3")  # 2.7.3: default effort high; 2.7.2: bounded, symlink-safe lock diagnostics
+        self.assertEqual(codex_ro.WRAPPER_VERSION, "2.8.0")  # 2.8.0: -c by allowlist (model_verbosity only); 2.7.3: default effort high; 2.7.2: bounded, symlink-safe lock diagnostics
         self.assertEqual(codex_ro.DEFAULT_MODEL, "gpt-6.1-sol")
         self.assertEqual(codex_ro.parse_args(["--prompt", "x", "--out-file", "o"]).effort, "high")
 
@@ -427,6 +434,8 @@ class IsolationArgvTests(unittest.TestCase):
 class ProjectConfigTests(_Dir, unittest.TestCase):
     """I2b / I-T4: a reviewed repo's .codex/config.toml can steer the reviewer
     (measured 2026-09-30: `developer_instructions` there decided the answer)."""
+
+    GIT_MARKER = False  # the cases build their own layout, one of them deliberately without git
 
     def _cfg(self, where: Path):
         (where / ".codex").mkdir(parents=True, exist_ok=True)
@@ -589,12 +598,16 @@ class DefaultModelMainTests(_Dir, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
+        # 2.8.0: the cwd (repo) is no write root; outputs go to a real .claudex-tmp/.
+        self.out = self.dir / ".claudex-tmp"
+        self.out.mkdir()
         self.previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, self.previous)
 
     def _main(self, *extra):
-        return codex_ro.main(["--prompt", "review this", "--out-file", "o.txt", *extra])
+        return codex_ro.main(
+            ["--prompt", "review this", "--out-file", str(self.out / "o.txt"), *extra])
 
     def _model_and_effort(self, cmd):
         i = cmd.index("-m")
@@ -621,8 +634,8 @@ class DefaultModelMainTests(_Dir, unittest.TestCase):
                         self._main()
                 self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
                 self.assertEqual(run.calls, [])
-                self.assertFalse((self.dir / "o.txt").exists())
-                self.assertFalse((self.dir / "o.txt.stream.json").exists())
+                self.assertFalse((self.out / "o.txt").exists())
+                self.assertFalse((self.out / "o.txt.stream.json").exists())
 
     def test_the_refusal_names_the_install_line_of_the_new_minimum(self):
         err = io.StringIO()
@@ -645,21 +658,25 @@ class DefaultModelMainTests(_Dir, unittest.TestCase):
         with _Run(stream=stream, version="0.162.1"):
             self.assertEqual(self._main(), 0)
 
-    def test_the_table_carries_both_measured_minimums(self):
+    def test_the_table_carries_every_measured_minimum(self):
         self.assertEqual(codex_ro.MODEL_MIN_CLI,
-                         {"gpt-6-sol": "0.156.0", "gpt-6.1-sol": "0.162.1"})
+                         {"gpt-6-sol": "0.156.0", "gpt-6.1-sol": "0.162.1", "gpt-6.2-sol": "0.172.0"})
 
 
 @PIN_RECORDED_MODEL
 class MainTests(_Dir, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        # 2.8.0: the cwd (repo) is no write root; outputs go to a real .claudex-tmp/.
+        self.out = self.dir / ".claudex-tmp"
+        self.out.mkdir()
         self.previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, self.previous)
 
     def _main(self, *extra):
-        return codex_ro.main(["--prompt", "review this", "--out-file", "o.txt", *extra])
+        return codex_ro.main(
+            ["--prompt", "review this", "--out-file", str(self.out / "o.txt"), *extra])
 
     def _locks(self):
         return [p.name for p in self.dir.rglob("*" + codex_ro.LOCK_SUFFIX)]
@@ -692,7 +709,19 @@ class MainTests(_Dir, unittest.TestCase):
                 self._main()
         self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
         self.assertEqual(run.calls, [])
-        self.assertFalse((self.dir / "o.txt.stream.json").exists())
+        self.assertFalse((self.out / "o.txt.stream.json").exists())
+
+    def test_gpt_6_2_sol_below_0_172_is_refused_before_the_run(self):
+        """gpt-6.2-sol needs codex-cli >= 0.172.0 (measured 26.11.2026): fail closed below."""
+        with _Run(version="0.171.9") as run:
+            with self.assertRaises(SystemExit) as caught:
+                self._main("--model", "gpt-6.2-sol")
+        self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
+        self.assertEqual(run.calls, [])
+
+    def test_gpt_6_2_sol_on_0_172_runs(self):
+        with _Run(version="0.172.0"):
+            self.assertEqual(self._main("--model", "gpt-6.2-sol"), 0)
 
     def test_a_timeout_releases_every_lock(self):
         with _Run(hang="once"):
@@ -703,22 +732,23 @@ class MainTests(_Dir, unittest.TestCase):
 
     def test_a_running_lock_refuses_a_second_run_and_leaves_its_files(self):
         """J-T15: same --err-file, different --out-file."""
-        (self.dir / "shared.err").write_text("first run's evidence", encoding="utf-8")
-        (self.dir / ("shared.err" + codex_ro.LOCK_SUFFIX)).write_text("pid 1", encoding="utf-8")
+        (self.out / "shared.err").write_text("first run's evidence", encoding="utf-8")
+        (self.out / ("shared.err" + codex_ro.LOCK_SUFFIX)).write_text("pid 1", encoding="utf-8")
         with _Run() as run:
             with self.assertRaises(SystemExit) as caught:
-                self._main("--err-file", "shared.err")
+                self._main("--err-file", str(self.out / "shared.err"))
         self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
         self.assertEqual(run.calls, [])
-        self.assertEqual((self.dir / "shared.err").read_text(encoding="utf-8"), "first run's evidence")
+        self.assertEqual((self.out / "shared.err").read_text(encoding="utf-8"), "first run's evidence")
 
     def test_a_lock_file_cannot_be_named_as_an_output(self):
-        (self.dir / ("o.txt" + codex_ro.LOCK_SUFFIX)).write_text("pid 1", encoding="utf-8")
+        (self.out / ("o.txt" + codex_ro.LOCK_SUFFIX)).write_text("pid 1", encoding="utf-8")
         with _Run() as run:
             with self.assertRaises(SystemExit) as caught:
-                codex_ro.main(["--prompt", "x", "--out-file", "o.txt" + codex_ro.LOCK_SUFFIX])
+                codex_ro.main(["--prompt", "x", "--out-file",
+                               str(self.out / ("o.txt" + codex_ro.LOCK_SUFFIX))])
         self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
-        self.assertTrue((self.dir / ("o.txt" + codex_ro.LOCK_SUFFIX)).exists())
+        self.assertTrue((self.out / ("o.txt" + codex_ro.LOCK_SUFFIX)).exists())
         self.assertEqual(run.calls, [])
 
     def test_a_project_config_refuses_before_the_run(self):

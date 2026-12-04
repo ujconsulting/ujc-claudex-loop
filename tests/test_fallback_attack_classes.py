@@ -27,6 +27,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fallback_review as fr  # noqa: E402
+from _fallback_home import FallbackHome, fallback_home  # noqa: E402,F401
 from test_attack_classes import BASH, exposure, plan_answer, plan_doc, skill_decision  # noqa: E402
 
 ADAPTER = SCRIPTS / "fallback_review.py"
@@ -88,7 +89,7 @@ class _Resp:
 
 
 @pytest.fixture
-def adapter(tmp_path, monkeypatch):
+def adapter(tmp_path, monkeypatch, request):
     """main() with a scripted transport. `replies` maps provider name -> reply text or an
     exception; every request is recorded with its payload."""
     state = SimpleNamespace(replies={}, calls=[], names=["one"], tmp=tmp_path)
@@ -111,9 +112,23 @@ def adapter(tmp_path, monkeypatch):
         "temperature": 0, "max_tokens": 100, "timeout": 5})
     monkeypatch.setattr(fr, "preflight", lambda p: (True, "ok"))
     monkeypatch.setattr(fr, "_opener", lambda url: Opener(url))
-    monkeypatch.setattr(fr, "load_dotenv", lambda path=".env": None)
+    # Plan B.11: the scan path runs; only the gitleaks binary is a clean stand-in.
+    monkeypatch.setattr(fr, "_gitleaks_verdict",
+                        lambda directory, *, repo_root, timeout=None: ("clean", []))
+    # No `.env` loader to stub any more: the profile store reads a throwaway home (set
+    # up here, not via the `fallback_home` fixture, because other modules reuse this
+    # fixture by import), and reviewer_names/profile above are stubbed anyway.
+    request.addfinalizer(FallbackHome(tmp_path / "fallback-home").activate())
     monkeypatch.setattr(fr, "read_confined", lambda p, l: Path(p).read_text(encoding="utf-8"))
     monkeypatch.setattr(fr, "read_confined_bytes", lambda p, l: Path(p).read_bytes())
+    # Plan H.4/H.1: the run starts in its review root (tmp_path, real path) and names it;
+    # --out lives in <root>/.claudex-tmp/. main() sets fr._REVIEW_ROOT -- restored after
+    # the test so no later in-process test inherits this root.
+    monkeypatch.setattr(fr, "_REVIEW_ROOT", None)
+    root = os.path.realpath(tmp_path)
+    monkeypatch.chdir(root)
+    (tmp_path / ".claudex-tmp").mkdir(exist_ok=True)
+    state.out = tmp_path / ".claudex-tmp" / "out.txt"
 
     def run(*extra, plan_text=None):
         plan = tmp_path / "plan.md"
@@ -121,7 +136,7 @@ def adapter(tmp_path, monkeypatch):
         system = tmp_path / "exposure-prompt.txt"
         system.write_text("exposure prompt", encoding="utf-8")
         argv = ["fallback_review.py", "--plan", str(plan), "--append-log", str(tmp_path / "LOG.md"),
-                "--out", str(tmp_path / "out.txt"), *extra]
+                "--out", str(state.out), "--review-root", root, *extra]
         argv = [a if a != "@system" else str(system) for a in argv]
         out, err = io.StringIO(), io.StringIO()
         monkeypatch.setattr(sys, "argv", argv)
@@ -156,7 +171,7 @@ def test_plan_answer_without_the_block_is_exit_5_and_logged_invalid(adapter):
     assert out == "DECISION: revise\n"
     log = adapter.log()
     assert "INVALID ATTEMPT" in log and log.count("effective decision: revise") == 1
-    assert (adapter.tmp / "out.txt").exists(), "the answer file is kept"
+    assert adapter.out.exists(), "the answer file is kept"
 
 
 def test_exposure_safe_without_findings_is_valid_in_round_one(adapter):
@@ -222,7 +237,7 @@ def test_the_plan_is_read_once_hash_and_prompt_from_the_same_bytes(adapter, monk
     assert len(reads) == 1, "the plan is read exactly once"
     import hashlib
     want = hashlib.sha256(original.encode("utf-8")).hexdigest()
-    assert want in (adapter.tmp / "out.txt").read_text(encoding="utf-8")
+    assert want in adapter.out.read_text(encoding="utf-8")
     prompt = adapter.calls[0][1]["messages"][1]["content"]
     assert "SWAPPED" not in prompt and "## Network surface and attack classes" in prompt
 
@@ -275,24 +290,31 @@ def stub():
 
 
 def _env(tmp_path, port, names):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDEX_", "HTTP", "http", "ALL_PROXY"))}
-    env["CLAUDEX_REVIEWERS"] = ",".join(names)
-    for n in names:
-        env[f"CLAUDEX_REVIEWER_{n.upper()}_BASE_URL"] = f"http://127.0.0.1:{port}/{n}/v1"
-        env[f"CLAUDEX_REVIEWER_{n.upper()}_MODEL"] = "m"
-    env["CLAUDEX_SCRATCH_DIR"] = str(tmp_path)
-    return env
+    # Profiles live in ~/.claudex/fallback.env (plan 2026-12-02, B.1): written into a
+    # throwaway home instead of the child's environment. Same profiles as before.
+    home = FallbackHome(tmp_path / "fallback-home")
+    # LOCAL_ONLY=1 (plan B.11): a real `-I` child talks to the loopback stub server, and
+    # nothing can replace its gitleaks call; the user's confirmation for a loopback
+    # profile is the one documented way past the scan. The scan has its own tests.
+    home.write_profiles({n: {"BASE_URL": f"http://127.0.0.1:{port}/{n}/v1", "MODEL": "m",
+                             "LOCAL_ONLY": "1"}
+                         for n in names}, order=names)
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("HTTP", "http", "ALL_PROXY"))}
+    return home.env(base, CLAUDEX_SCRATCH_DIR=tmp_path)
 
 
 def _real_adapter(tmp_path, port, names, *extra, attempt=1, log="LOG.md"):
-    work = tmp_path / "work"
-    work.mkdir(exist_ok=True)
+    # The review root is `work` (real path, plan H.4); --out goes to <root>/.claudex-tmp/,
+    # the ledger LOG.md stays in the scratch (tmp_path, CLAUDEX_SCRATCH_DIR).
+    work = Path(os.path.realpath(tmp_path / "work"))
+    (work / ".claudex-tmp").mkdir(parents=True, exist_ok=True)
     (work / "input.md").write_text(plan_doc(), encoding="utf-8")
     (work / "prompt.txt").write_text("the exposure prompt", encoding="utf-8")
     argv = [sys.executable, "-I", "-B", str(ADAPTER), "--attack-classes", "exposure",
             "--attempt", str(attempt), "--plan", str(work / "input.md"),
             "--system-file", str(work / "prompt.txt"), "--append-log", str(tmp_path / log),
-            "--out", str(work / f"out-a{attempt}.txt"), *extra]
+            "--out", str(work / ".claudex-tmp" / f"out-a{attempt}.txt"),
+            "--review-root", str(work), *extra]
     return subprocess.run(argv, cwd=work, env=_env(tmp_path, port, names), capture_output=True, timeout=120)
 
 
@@ -348,12 +370,14 @@ def test_real_adapter_aborting_before_the_entry_writes_none(tmp_path, stub):
     # missing; and it lies in a sibling of tmp_path, never in the real home directory.
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
+    repo = Path(os.path.realpath(repo))
     sibling = tmp_path.parent / f"{tmp_path.name}-outside"
     sibling.mkdir()
     outside = sibling / "claudex-t29a-not-allowed.md"
     outside.write_text("plan outside the allowed roots\n", encoding="utf-8")
     argv = [sys.executable, "-I", "-B", str(ADAPTER), "--attack-classes", "plan",
-            "--plan", str(outside), "--append-log", str(tmp_path / "LOG.md")]
+            "--plan", str(outside), "--append-log", str(tmp_path / "LOG.md"),
+            "--review-root", str(repo)]
     done = subprocess.run(argv, cwd=repo, env=_env(tmp_path, stub.server_port, ["one"]),
                           capture_output=True, timeout=60)
     # Gate recheck-1 QUALITY-1: a confined-input refusal is exit 2, not SystemExit's 1.
@@ -373,8 +397,9 @@ def test_real_adapter_refused_input_is_exit_2_with_the_reason_on_stderr(tmp_path
     if not name.startswith("missing"):
         plan.write_text("plan\n", encoding="utf-8")
     argv = [sys.executable, "-I", "-B", str(ADAPTER), "--attack-classes", "plan",
-            "--plan", str(plan), "--append-log", str(tmp_path / "LOG.md")]
-    done = subprocess.run(argv, cwd=tmp_path, env=_env(tmp_path, stub.server_port, ["one"]),
+            "--plan", str(plan), "--append-log", str(tmp_path / "LOG.md"),
+            "--review-root", os.path.realpath(tmp_path)]
+    done = subprocess.run(argv, cwd=os.path.realpath(tmp_path), env=_env(tmp_path, stub.server_port, ["one"]),
                           capture_output=True, timeout=60)
     assert done.returncode == 2, done.stderr.decode(errors="replace")
     assert done.stdout == b"DECISION: no-review\n"

@@ -185,8 +185,11 @@ class AppliedBase(_Dir, unittest.TestCase):
         self.home = self.dir / "codexhome"
         self.home.mkdir()
         # A git-looking root, so the wrapper's own "not inside a git repository" notice does
-        # not land on stderr and make the "warns" assertions below vacuous.
-        (self.dir / ".git").mkdir()
+        # not land on stderr and make the "warns" assertions below vacuous. (_Dir may have
+        # created it already.)
+        (self.dir / ".git").mkdir(exist_ok=True)
+        # 2.8.0: the repo is no write root; outputs go to a real .claudex-tmp/.
+        (self.dir / ".claudex-tmp").mkdir()
         self.previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, self.previous)
@@ -216,7 +219,7 @@ class AppliedBase(_Dir, unittest.TestCase):
               extra_args=()):
         self.on_prompt = on_prompt
         self._stream = stream
-        argv = ["--prompt", "review this", "--out-file", "o.txt",
+        argv = ["--prompt", "review this", "--out-file", str(self.dir / ".claudex-tmp" / "o.txt"),
                 "--model", "gpt-6.1-sol", "--effort", "medium", *extra_args]
         if resume:
             argv += ["--resume", thread_of(stream)]

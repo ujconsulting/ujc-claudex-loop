@@ -20,10 +20,13 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fallback_review  # noqa: E402
+from _fallback_home import FallbackHome  # noqa: E402
 
 
 class _Redirector(http.server.BaseHTTPRequestHandler):
@@ -309,14 +312,46 @@ class MandatoryLogTests(unittest.TestCase):
     """
 
     def test_a_run_without_append_log_is_refused(self):
-        argv = ["fallback_review.py", "--plan", "PLAN.md"]
+        # Since 2.10.0 --review-root is checked first; without it this test went green
+        # on that refusal and never reached the one it is about. Run from a real
+        # review root so the --append-log rule is what refuses.
+        import contextlib
+        import io
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # main() loads the reviewer profiles before it reaches the --append-log rule: a
+        # throwaway home with no CLAUDEX_* variable, so the real ~/.claudex/fallback.env
+        # of whoever runs the suite is never read (inspection R1 finding 19).
+        home = FallbackHome(os.path.realpath(tmp.name))
+        self.addCleanup(home.activate())
+        root = str(home.root / "work")
+        os.mkdir(root)
+        previous_cwd = os.getcwd()
+        os.chdir(root)
+        self.addCleanup(os.chdir, previous_cwd)
+        saved_root = getattr(fallback_review, "_REVIEW_ROOT", None)
+        self.addCleanup(setattr, fallback_review, "_REVIEW_ROOT", saved_root)
+        argv = ["fallback_review.py", "--plan", "PLAN.md", "--review-root", root]
         previous = sys.argv
         sys.argv = argv
+        err = io.StringIO()
+        homes = []
+        real_store = fallback_review._profile_store
+
+        def spy_store():
+            homes.append(os.path.realpath(os.path.expanduser("~")))
+            return real_store()
+
         try:
-            with self.assertRaises(SystemExit) as caught:
+            with mock.patch.object(fallback_review, "_profile_store", spy_store), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
                 fallback_review.main()
             # argparse's ap.error() exits 2 -- a refusal, not a review.
             self.assertEqual(caught.exception.code, 2)
+            self.assertIn("--append-log is required", err.getvalue())
+            self.assertNotIn("--review-root is required", err.getvalue())
+            self.assertEqual(homes, [os.path.realpath(str(home.home))],
+                             "the profiles must come from the throwaway home only")
         finally:
             sys.argv = previous
 

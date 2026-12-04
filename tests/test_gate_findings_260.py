@@ -49,8 +49,13 @@ class _Dir:
 
 
 class _InDir(_Dir):
+    """cwd = self.dir. 2.8.0: the cwd (repo) is no write root, so outputs go to a real
+    `.claudex-tmp/` (self.out; relative OUT_REL in argv)."""
+
     def setUp(self):
         super().setUp()
+        self.out = self.dir / ".claudex-tmp"
+        self.out.mkdir()
         self.previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, self.previous)
@@ -70,7 +75,7 @@ class Blind0149Tests(_InDir, unittest.TestCase):
         stream = (FIX_0149 / "blind-run.stream.json").read_text(encoding="utf-8")
         stderr = (FIX_0149 / "blind-run.stderr.txt").read_text(encoding="utf-8")
         with _Run(stream=stream, stderr=stderr):
-            self.assertEqual(codex_ro.main(["--prompt", "x", "--out-file", "o.txt"]), codex_ro.EXIT_BLIND)
+            self.assertEqual(codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt"]), codex_ro.EXIT_BLIND)
 
 
 # --- DOD 3 / TESTS 1: the event sequence is a contract ---------------------------
@@ -113,7 +118,7 @@ class OversizedThroughMainTests(_InDir, unittest.TestCase):
         with unittest.mock.patch.object(codex_ro, "EVIDENCE_LIMIT", 400), \
                 _Run(stream=THREAD + TURN + ANSWER * 50 + DONE), \
                 unittest.mock.patch.object(sys, "stdout", out):
-            code = codex_ro.main(["--prompt", "x", "--out-file", "o.txt"])
+            code = codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt"])
         self.assertEqual(code, codex_ro.EXIT_BLIND)
         self.assertIn("THREAD_ID=01a0f16c-ae19-72c0-98e5-1055dcc3b78c", out.getvalue())
 
@@ -128,7 +133,7 @@ class LockLifecycleTests(_InDir, unittest.TestCase):
 
     def test_exit_1_releases_every_lock(self):
         with _Run(answer=None):
-            self.assertEqual(codex_ro.main(["--prompt", "x", "--out-file", "o.txt"]), codex_ro.EXIT_EMPTY)
+            self.assertEqual(codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt"]), codex_ro.EXIT_EMPTY)
         self.assertEqual(self._locks(), [])
 
     def test_a_second_run_while_the_first_is_in_flight_is_refused(self):
@@ -137,7 +142,8 @@ class LockLifecycleTests(_InDir, unittest.TestCase):
 
         def second_run_inside_the_first(*_):
             try:
-                codex_ro.main(["--prompt", "y", "--out-file", "other.txt", "--err-file", "shared.err"])
+                codex_ro.main(["--prompt", "y", "--out-file", ".claudex-tmp/other.txt",
+                               "--err-file", ".claudex-tmp/shared.err"])
                 seen["code"] = 0
             except SystemExit as exc:
                 seen["code"] = exc.code
@@ -160,19 +166,28 @@ class LockLifecycleTests(_InDir, unittest.TestCase):
 
         run._popen = popen
         with run:
-            first = codex_ro.main(["--prompt", "x", "--out-file", "o.txt", "--err-file", "shared.err"])
+            first = codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt",
+                                   "--err-file", ".claudex-tmp/shared.err"])
         self.assertEqual(first, 0, "the first run finishes normally")
         self.assertEqual(seen["code"], codex_ro.EXIT_REFUSED)
         self.assertIn("shared.err" + codex_ro.LOCK_SUFFIX, seen["first_locks"])
         self.assertEqual(self._locks(), [])
 
     def test_directories_a_refused_run_created_are_removed_again(self):
-        (self.dir / "shared.err").write_text("first", encoding="utf-8")
-        (self.dir / ("shared.err" + codex_ro.LOCK_SUFFIX)).write_text("pid 1", encoding="utf-8")
-        with _Run():
-            with self.assertRaises(SystemExit):
-                codex_ro.main(["--prompt", "x", "--out-file", "fresh/deeper/o.txt", "--err-file", "shared.err"])
-        self.assertFalse((self.dir / "fresh").exists(), "a refused run leaves the tree as it found it")
+        """The refusal must be the LOCK refusal, after fresh/deeper/ was created --
+        since 2.8.0 a target in the repo outside .claudex-tmp/ is refused before any
+        directory exists, which would pass this test without exercising the cleanup."""
+        (self.out / "shared.err").write_text("first", encoding="utf-8")
+        (self.out / ("shared.err" + codex_ro.LOCK_SUFFIX)).write_text("pid 1", encoding="utf-8")
+        err = io.StringIO()
+        with _Run(), unittest.mock.patch.object(sys, "stderr", err):
+            with self.assertRaises(SystemExit) as caught:
+                codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/fresh/deeper/o.txt",
+                               "--err-file", ".claudex-tmp/shared.err"])
+        self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
+        self.assertIn("another run holds", err.getvalue())
+        self.assertNotIn("inside the repo", err.getvalue())
+        self.assertFalse((self.out / "fresh").exists(), "a refused run leaves the tree as it found it")
 
 
 # --- QUALITY 2: a start failure is an exit code, not a traceback ------------------
@@ -185,7 +200,7 @@ class StartFailureTests(_InDir, unittest.TestCase):
         run._popen = lambda cmd, **kw: (_ for _ in ()).throw(FileNotFoundError("gone"))
         with run:
             with self.assertRaises(SystemExit) as caught:
-                codex_ro.main(["--prompt", "x", "--out-file", "o.txt"])
+                codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt"])
         self.assertEqual(caught.exception.code, codex_ro.EXIT_NO_CODEX)
         self.assertEqual(sorted(p.name for p in self.dir.rglob("*" + codex_ro.LOCK_SUFFIX)), [])
 
@@ -199,7 +214,7 @@ class ThreadIdOutputTests(_InDir, unittest.TestCase):
         evil = _line({"type": "thread.started", "thread_id": "01a0\nOUT=C:\\evil.txt"})
         out = io.StringIO()
         with _Run(stream=evil + TURN + CMD(0) + DONE), unittest.mock.patch.object(sys, "stdout", out):
-            codex_ro.main(["--prompt", "x", "--out-file", "o.txt"])
+            codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt"])
         self.assertNotIn("\nOUT=C:\\evil.txt", out.getvalue())
         self.assertNotIn("THREAD_ID=01a0\n", out.getvalue())
 

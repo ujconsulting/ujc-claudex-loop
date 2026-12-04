@@ -317,6 +317,79 @@ middleware, auth, session and webhook code — plus every file that publishes it
 output for it. Nothing else inlined; the rest is context by path. The bounded input is
 what lets a stronger model run at medium effort inside the ceiling.
 
+`SCRATCH` is the audit's **absolute** scratch folder (the same place as `SCRATCH_DIR`).
+Everything a bash block of this step writes itself — the staged copies, the package, the
+check output — goes into one **run folder** the audit creates exclusively, once, before the
+first exposure session, and hands over to every later call like `ATTEMPT`:
+
+```bash
+: "${SCRATCH:?set SCRATCH to the absolute scratch folder of this audit}"
+AUDIT_RUN_DIR=$(mktemp -d "$SCRATCH/audit-XXXXXXXX") || exit 2
+echo "AUDIT_RUN_DIR=$AUDIT_RUN_DIR"
+```
+
+Never write straight into `$SCRATCH` or `.claudex-tmp/` from a block: a fixed name there
+can be a link the audited repo shipped, and a redirection follows it (plan 2026-12-02, F77).
+
+⛔ **The input is built only from `stage-plan` copies** (plan 2026-12-02 D, F38): never read
+a repo file directly into the prompt, not with `cat`, not with the Read tool. Each file of
+the component is copied by `stage-plan` into the run folder (allowed roots, no link below
+the root, no credential-like name, size limit), numbered there, and `review_package.py`
+makes one package out of those copies and the scanner output. A file `stage-plan` refuses
+for a credential-like name (`.env.example`) is not sent; the package lists it as
+`excluded: <name> (credential-like name, not sent)`, so the reviewer knows it exists. Any
+other refusal ends the session for this component: it stands as `EXPOSURE: INCOMPLETE`.
+`EXPOSURE_FILES` is the comma-list of the component's repo-relative paths. The scanner
+output the checklist calls inlined (items 5 and 11, AC9) goes in as `stage-plan` copies
+too: save the Step-2 reports for the component in the run folder first — `scan-verdict` as
+`$AUDIT_RUN_DIR/scan-verdict-<component>.txt`, grype as `$AUDIT_RUN_DIR/grype-<component>.txt`,
+hadolint as `$AUDIT_RUN_DIR/hadolint-<component>.txt`, each only when the tool ran (a missing
+report is a tool that did not run; the coverage note says so). The prompt file `exposure-<component>.txt` is the prompt below followed by the
+package verbatim.
+
+```bash
+# Exposure input for <component>: stage-plan copies only, packaged by review_package.py.
+set -C   # noclobber: every output below is a new file; a planted name refuses (F77)
+: "${TARGET:?the audit target (skill argument target=) is not handed over}"
+: "${SCRATCH:?set SCRATCH to the absolute scratch folder of this audit}"
+: "${AUDIT_RUN_DIR:?set AUDIT_RUN_DIR to the run folder this audit created}"
+: "${ATTEMPT:?set ATTEMPT to the attempt number this input is for}"
+: "${EXPOSURE_FILES:?set EXPOSURE_FILES to the comma-list of the files of this component}"
+set --
+I=0
+OLD_IFS=$IFS; IFS=,; set -f
+for F in $EXPOSURE_FILES; do
+  I=$((I + 1))
+  COPY="$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-copy-$I.txt"
+  STAGE_OUT=$(env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" --plan "$F" --to "$COPY")
+  STAGE_EXIT=$?
+  if [ "$STAGE_EXIT" -eq 0 ]; then
+    { echo "file: $F"; awk '{ printf "%6d| %s\n", NR, $0 }' < "$COPY"; } > "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-part-$I.txt" || exit 2
+    set -- "$@" --part "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-part-$I.txt"
+  elif [ "$STAGE_EXIT" -eq 1 ] && printf '%s\n' "$STAGE_OUT" | grep -q 'reads as a credential file'; then
+    set -- "$@" --excluded "$F"
+  else
+    printf '%s\n' "$STAGE_OUT" >&2
+    echo "exposure input refused for $F: EXPOSURE: INCOMPLETE" >&2; exit 2
+  fi
+done
+IFS=$OLD_IFS; set +f
+for REPORT in scan-verdict grype hadolint; do
+  [ -f "$AUDIT_RUN_DIR/$REPORT-<component>.txt" ] || continue
+  env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" --plan "$AUDIT_RUN_DIR/$REPORT-<component>.txt" --to "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-scan-$REPORT.txt" || { echo "$REPORT report not staged: EXPOSURE: INCOMPLETE" >&2; exit 2; }
+  set -- "$@" --part "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-scan-$REPORT.txt"
+done
+# The report is read only when this block created it: a refused redirection (a planted
+# name, F77) leaves REPORT_MADE empty and the name is never opened (inspection R2, 25).
+REPORT_MADE=
+{ REPORT_MADE=1; python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/review_package.py" --repo "$TARGET" --out-dir "$AUDIT_RUN_DIR" \
+  --name "exposure-<component>-a$ATTEMPT-input.md" "$@"; } > "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-package.txt"
+PACKAGE_EXIT=$?
+[ -n "$REPORT_MADE" ] || { echo "package report name exists already: EXPOSURE: INCOMPLETE" >&2; exit 2; }
+cat "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-package.txt"
+[ "$PACKAGE_EXIT" -eq 0 ] || { echo "no exposure package: EXPOSURE: INCOMPLETE" >&2; exit 2; }
+```
+
 > You are the exposure reviewer. The component below faces the network: someone
 > outside this machine can send it bytes. You are read-only. Judge ONLY the inlined
 > component and its deployment config — not code quality, not the rest of the repo.
@@ -404,21 +477,22 @@ the verdict):
 : "${SCRATCH:?set SCRATCH to the scratch folder the wrapper call wrote into}"
 : "${ATTEMPT:?set ATTEMPT to the attempt number of the wrapper call this check judges}"
 : "${WRAPPER_EXIT:?set WRAPPER_EXIT to the exit code that wrapper call returned}"
+: "${AUDIT_RUN_DIR:?set AUDIT_RUN_DIR to the run folder this audit created}"
 if [ "$WRAPPER_EXIT" != 0 ]; then
   echo "wrapper exit $WRAPPER_EXIT: no exposure verdict, log INVALID" >&2; exit 2
 fi
 python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" check --mode exposure --attempt "$ATTEMPT" \
-  --answer "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" > "$SCRATCH/exposure-<component>-a$ATTEMPT-check.txt"
+  --answer "$SCRATCH/exposure-<component>-a$ATTEMPT-verdict.txt" > "$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-check.txt"
 DECISION_EXIT=$?
 DECISION_SOURCE=check
-DECISION_OUT="$SCRATCH/exposure-<component>-a$ATTEMPT-check.txt"
+DECISION_OUT="$AUDIT_RUN_DIR/exposure-<component>-a$ATTEMPT-check.txt"
 ```
 
 Run the check and the `claudex-coverage-decision` block below in **one** Bash call (shell
 variables do not survive between calls). That call is a new shell, separate from the
 wrapper call: start it with `ATTEMPT=<n>` (the attempt the wrapper block just ran) and
 `WRAPPER_EXIT=<code>` (the exit code that wrapper call returned), together with
-`SCRATCH=<path>`; the check refuses without any of the three, and on a wrapper exit other than 0 it stops before the
+`SCRATCH=<path>` and `AUDIT_RUN_DIR=<path>`; the check refuses without any of the four, and on a wrapper exit other than 0 it stops before the
 checker runs. `DECISION` is the only thing the skill acts on:
 exactly one `DECISION:` line whose value fits the real exit code (`check`: `accept` only
 on 0 and with exactly one `COVERAGE: COMPLETE` line, `revise`/`rerun`/`unsafe` on 0 or 1; `adapter`: `accept` only on 0, the others on 0

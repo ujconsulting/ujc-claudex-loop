@@ -13,7 +13,8 @@ automatically; read it before reviewing anything here.
 |---|---|
 | `scripts/codex_ro.py` | The read-only wrapper. **Canonical copy** — repos receive it as `tools/codex_ro.py`, and `scripts/wrapper_drift.py` reports copies that fell behind. |
 | `scripts/claudex_roles.py` | Who produces and who grades. Two unswitchable gates. |
-| `scripts/fallback_review.py` | The reviewer chain when the Codex quota is out. The egress boundary. Takes part in the wrapper's output locks (`<path>.claudex-lock`). |
+| `scripts/fallback_review.py` | The reviewer chain when the Codex quota is out. The egress boundary: profiles only from `~/.claudex/fallback.env`, remote hosts only released in `~/.claudex/allowed_egress.yaml` (own stdlib parser; env and repo files only narrow), gitleaks scan of every request before it is sent, `--review-root` mandatory. Takes part in the wrapper's output locks (`<path>.claudex-lock`). |
+| `scripts/review_package.py` | Diff package for the review gates without the repo's drivers (`--no-ext-diff --no-textconv`, no hooks, no replace refs, pinned tree ids, blobs classified from a bounded prefix, released paths rendered with `--text`): credential-like names excluded, binaries and submodules as metadata only. Decides what of a diff leaves the machine -- a control. |
 | `scripts/review_mirror.py` | Review copy for repos on network shares: immutable generations with a receipt (`MIRROR=`, `--verify`, `--prune`). Decides which repo files exist in the copy -- a control, not a convenience. |
 | `agents/claudex-reader.md`, `agents/claudex-hunter.md` | Plugin agents for Claude reviewers (`Read, Grep, Glob`) and hunt analysts (no tools). Their `tools:` lines are measured boundaries — `tests/test_agents.py` holds them. |
 | `scripts/hunt_run.py` (+ `hunt_snapshot.py`, `redact_payload.py`, `verify_record.py`, `vendor_skill.py`, `hunt_io.py`) | The security hunt of `audit` Step 3c: pinned Cloudflare skill snapshot, frozen redacted input, cold bound verification, append-only ledger; every input Claude hands it goes in through `hunt_run.py put` (stdin, exclusive creation). `config/gitleaks.toml` is the plugin-owned scanner config. |
@@ -95,8 +96,8 @@ covering them:
 | Job | Runs on | What |
 |---|---|---|
 | `tests` | Linux · macOS · Windows, Python 3.10 and 3.13 | `pytest` only |
-| `tests-without-pyyaml` | Linux | `pytest` with PyYAML proven absent |
-| `shell` · `workflows` · `secrets` | Linux only | shellcheck · actionlint · gitleaks |
+| `tests-without-pyyaml` | Linux | `pytest` with PyYAML proven absent (`claudex_roles.py` falls back to its built-in parser; the egress allowlist never needs PyYAML since 2.10.0) |
+| `shell` · `workflows` · `secrets` | Linux only | shellcheck · actionlint · gitleaks (repo scan, then `tests/test_fallback_scan.py` with a pinned gitleaks and `CLAUDEX_REQUIRE_GITLEAKS=1`) |
 | `python-security` | Linux only | bandit (medium+ severity) · pip-audit (the frozen dev environment) |
 
 Windows is in the matrix because that is where this plugin is actually used and the

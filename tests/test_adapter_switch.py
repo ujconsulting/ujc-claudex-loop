@@ -172,6 +172,16 @@ def test_every_released_version_is_known():
     assert len(lines) >= 11 and all(re.match(r"^[0-9a-f]{64} ", l) for l in lines)
 
 
+def test_the_current_adapter_is_in_the_release_list():
+    """Inspection 2026-12-04, finding 13: adapter-check adds the running adapter on the fly,
+    so a missing entry only bites at the NEXT release -- when copies of this version count as
+    modified. The release gate is here: change the adapter, append its hash. No git needed."""
+    digest = ac.canonical_sha256(CANONICAL)
+    listed = {line.split()[0] for line in ac.RELEASES_FILE.read_text(encoding="utf-8").splitlines()
+              if line and not line.startswith("#")}
+    assert digest in listed, f"append '{digest} <version> <date>' to {ac.RELEASES_FILE.name}"
+
+
 # A released adapter, checked in byte for byte (`git show 3f41552:scripts/fallback_review.py`),
 # so a shallow CI clone still has it. `.txt`: never collected, linted or imported.
 RELEASE_FIXTURE = REPO / "tests" / "fixtures" / "fallback_review-3f41552.py.txt"
@@ -353,7 +363,9 @@ def test_plan_fallback_block_starts_the_adapter_only_when_allowed(tmp_path, tool
         + _plan_fallback_block()
         + f'export PATH="{_posix(Path(shutil.which("tr")).parent) if shutil.which("tr") else _posix(empty)}"\n'
         + decide, encoding="utf-8", newline="\n")
-    done = subprocess.run([BASH, str(script)], capture_output=True, timeout=120, cwd=tmp_path)
+    # The block runs in the review root, like `env -C "$TARGET"` (plan H.4): the adapter
+    # refuses any other working directory than its --review-root.
+    done = subprocess.run([BASH, str(script)], capture_output=True, timeout=120, cwd=root)
     out = done.stdout.decode()
     assert marker.exists() == started, out + done.stderr.decode()
     assert f"DECISION={decision}" in out, out + done.stderr.decode()

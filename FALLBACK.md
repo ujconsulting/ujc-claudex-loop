@@ -54,7 +54,7 @@ Terminal-failure signals, any one of which triggers the protocol:
 - stderr contains `429`, `usage limit`, `quota`, or an auth error (`401`);
 - the verdict file is empty on exit 0 **twice in a row** (one empty file is a
   stumble — retry once first);
-- `scripts/codex_usage.py` reports a window at/over its threshold.
+- `codex_usage.py` (the plugin's copy, below) reports a window at/over its threshold.
 
 ## Knowing when Codex comes back (no API call needed)
 
@@ -63,9 +63,12 @@ Codex CLI writes a `rate_limits` snapshot into its local session rollouts
 weekly window, each with `used_percent` and `resets_at`, plus credit balance.
 
 ```bash
-python scripts/codex_usage.py           # human-readable; exit 1 at >= 95 % used
-python scripts/codex_usage.py --json    # raw snapshot
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"           # human-readable; exit 1 at >= 95 % used
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py" --json    # raw snapshot
 ```
+
+Always the plugin's copy, started isolated (`-I -B`): since 2.10.0 no skill creates or
+starts a `tools/codex_usage.py` in the repository under review.
 
 Run it before round 1 (don't start a loop that cannot finish) and after any
 suspected exhaustion (tell the user *when* the reviewer returns, not just that
@@ -89,15 +92,21 @@ it is gone).
 One script covers every provider, because they all speak the OpenAI
 chat-completions dialect: LM Studio, Ollama (both local — nothing leaves the
 machine), OpenRouter, OpenAI, Google Gemini and Anthropic (via their
-OpenAI-compatibility endpoints). Reviewers are named profiles in the
-environment or a git-ignored `.env` (see [.env.example](./.env.example)):
+OpenAI-compatibility endpoints). Reviewers are named profiles in
+`~/.claudex/fallback.env` (see [Where the configuration lives](#where-the-configuration-lives-210)
+and the template [.env.example](./.env.example)).
+
+Every mode except `--list` needs `--review-root "$TARGET"` and must run **in** that
+directory (`env -C "$TARGET"`): the adapter refuses with exit 2 when its working directory
+is not exactly the named root (same rule as the wrapper's `--expect-workdir`). The review
+root decides the read and write roots and where narrowing files are looked for.
 
 ```bash
 ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"   # plan and exposure rounds: always this file
 python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
 [ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
-python -I -B "$ADAPTER" --list                    # what is configured
-python -I -B "$ADAPTER" --check                   # preflight all of it
+python -I -B "$ADAPTER" --list                    # what is configured (no review root needed)
+env -C "$TARGET" python -I -B "$ADAPTER" --review-root "$TARGET" --check   # preflight all of it
 ```
 
 Then run **exactly one** of the two review calls per attempt — both write the same
@@ -110,9 +119,11 @@ python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --r
 [ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
-CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
-    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
-    --log PLAN-REVIEW-LOG.md --round "$ROUND" --append-log PLAN-REVIEW-LOG.md \
+: "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
+: "${SCRATCH_DIR:?set SCRATCH_DIR to the scratchpad PLAN_RUN_DIR was created in}"
+env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
+    --review-root "$TARGET" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" \
+    --round "$ROUND" --append-log "$LOG_FILE" \
     --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt"
 ```
 
@@ -124,11 +135,20 @@ python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --r
 [ -n "$ADAPTER" ] || { echo "fallback disabled: confirm the adapter switch first"; exit 2; }
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
-CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --chain --attack-classes plan \
-    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" \
-    --log PLAN-REVIEW-LOG.md --round "$ROUND" --append-log PLAN-REVIEW-LOG.md \
+: "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
+: "${SCRATCH_DIR:?set SCRATCH_DIR to the scratchpad PLAN_RUN_DIR was created in}"
+env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --chain --attack-classes plan \
+    --review-root "$TARGET" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" \
+    --round "$ROUND" --append-log "$LOG_FILE" \
     --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt"
 ```
+
+With `env -C` a relative `LOG_FILE` is read from the review root. `--append-log` must name
+the review ledger: a file whose name ends in `log.md`, never `AGENTS.md`, `CLAUDE.md`,
+`CHANGELOG.md`, a `README*`, a `SKILL.md` or anything below `skills/`, `agents/`, `hooks/`,
+`.claude/`, `.codex/`. `--out` must lie in the scratch (below). `env -C` is GNU `env`
+(coreutils 8.28 or later; Git Bash ships it). Stock macOS `env` may not know `-C` — test with
+`env -C / true`, and see `docs/betrieb.md` section 5 for the coreutils fix.
 
 **Plan and exposure rounds run only the plugin adapter** (`${CLAUDE_PLUGIN_ROOT}/scripts/
 fallback_review.py`, `python -I -B`), never a copy in the repo under review: a
@@ -141,12 +161,87 @@ the user confirms the switch with `fallback_adapter_switch_ok: <repo realpath>` 
 `~/.claude/claudex.yaml`. The value must be fully qualified (on Windows with drive or UNC
 share; `\bin` is refused) and is compared as written with the path that `adapter-check`
 prints in its `REASON: confirm with ...` line: it is not resolved, so a junction or symlink
-alias confirms nothing. On a network drive that path can be the UNC form. The DoD and docs
-modes are unchanged.
+alias confirms nothing. On a network drive that path can be the UNC form. The DoD, docs
+and tests gates of `code-review` and `docs-backfill` call the plugin adapter
+(`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`) directly; no mode starts
+a repo copy any more, and `setup` no longer creates one (2.10.0).
 
 With no profiles configured the script refuses with a clear message — the
 loop then only has *wait* and *skip*, exactly today's behavior. Backward
-compatible by default.
+compatible by default. When a `.env` exists in the working directory, the message adds
+that it is no longer read.
+
+## Where the configuration lives (2.10)
+
+The threat model since 2.10.0: your user account, its profile and the process environment
+are trusted; the repository under review, and every text the agent reads from it, is not.
+So nothing in the repository may decide which reviewer gets the plan, or where it goes.
+
+| What | Where | Notes |
+|---|---|---|
+| Reviewer profiles | `~/.claudex/fallback.env` only | Template: [.env.example](./.env.example). A repo or working-directory `.env` is never opened; `CLAUDEX_REVIEWERS` / `CLAUDEX_REVIEWER_*` in the process environment are ignored with a `NOTE:` |
+| API keys | process environment only | Named by `CLAUDEX_REVIEWER_<NAME>_API_KEY_ENV`; an inline `..._API_KEY` **stops the run** |
+| Release of a remote host | `~/.claudex/allowed_egress.yaml` only | Without it every remote host is refused; verified loopback needs no entry |
+| Narrowing | `CLAUDEX_EGRESS_ALLOW`, `CLAUDEX_EGRESS_ALLOWLIST`, every `config/allowed_egress.yaml` from the review root up to the filesystem root | Can only remove hosts and schemes, never add one |
+| Minimum findings (legacy modes) | `CLAUDEX_FALLBACK_MIN_FINDINGS`, `--min-findings` | Floor 3; both can only raise it |
+
+**`fallback.env`.** One `KEY=VALUE` per line, whole-line comments with `#` (a comment after
+a value becomes part of the value). Accepted keys: `CLAUDEX_REVIEWERS` and
+`CLAUDEX_REVIEWER_<NAME>_<FIELD>` with `BASE_URL`, `MODEL`, `TEMPERATURE`, `MAX_TOKENS`,
+`TIMEOUT`, `AUTOLOAD`, `CONTEXT`, `API_KEY_ENV`, `LOCAL_ONLY`; other lines are skipped with a
+`NOTE:` naming line and key, never the value. `BASE_URL` must not carry user info
+(`user:pass@`), a query or a fragment. `--reviewer <name>` only accepts a name listed in
+`CLAUDEX_REVIEWERS`: a profile that is defined but not in the chain cannot be picked.
+
+**`allowed_egress.yaml`.** The adapter reads it with its own strict parser (stdlib only —
+**PyYAML is not needed**; under the plugin's `python -I` a user-site PyYAML was never
+visible anyway), in exactly this form:
+
+```yaml
+version: 1
+hosts:
+  - host: openrouter.ai
+    schemes: [https]
+    why: Fallback reviewer. Everything sent there leaves the house.
+```
+
+Entries at two spaces under `hosts:`, their keys at four, `schemes` a one-line list of
+`http`/`https` (default `[https]`), `why` optional, values plain or in `'...'`/`"..."`
+without escapes, blank lines and whole-line comments allowed. Refused with file and line
+number (never the content): tabs, any other indentation, a comment after a value, flow
+mappings, anchors, aliases, tags, `---`, block scalars, unknown or duplicate keys, a host
+listed twice, `version` other than `1`, an empty `hosts`. Host matching is exact — no
+wildcards, no suffixes. Plain `http` still reaches verified loopback only, whatever a list
+says. `CLAUDEX_EGRESS_ALLOWLIST` names a file in the same format; a narrowing file that is
+named or present but unreadable means nothing is sent. Egress is checked again right before
+the request, so a host removed between preflight and send ends that reviewer.
+
+**Policy files are read safely.** Both files in `~/.claudex/` and every narrowing file go
+through one bounded reader: no link, junction or reparse point on the way, a regular file
+(no FIFO, no device), at most 64 KiB, strict UTF-8 (a BOM is tolerated).
+
+**Secret scan before every send.** The adapter scans exactly what the request would carry
+(system prompt, plan or package, log) with gitleaks and the plugin's rules
+(`config/gitleaks.toml`, findings redacted). No gitleaks on a trusted `PATH` entry, a
+timeout, an unreadable report or a finding means **nothing is sent** (single review: exit 2;
+`--chain`: that profile is skipped with its reason); the message names rule, input and line,
+never the value. The scan applies to loopback too, because a local service can forward. The
+one waiver: `CLAUDEX_REVIEWER_<NAME>_LOCAL_ONLY=1` in `fallback.env` **and** a verified
+loopback endpoint — your statement that this service forwards nothing. So gitleaks is a
+prerequisite for every remote reviewer.
+
+**`lms` for `AUTOLOAD`** is started only by an absolute path from a trusted `PATH` entry
+(fully qualified, not `.`, not the working directory or the repo, on Windows only
+`lms.exe`).
+
+**Read and write roots.** The adapter reads `--plan`, `--log` and `--system-file` only below
+the review root, its `<root>/.claudex-tmp/` or a checked `CLAUDEX_SCRATCH_DIR` (absolute,
+existing, inside the review root or strictly below the temp dir, on POSIX also private), with
+no link below the root, and refuses a file with more than one hard link. `--out` must lie in
+`<root>/.claudex-tmp/` or that scratch dir, never elsewhere in the repo. An input may not be
+an output (only `--log` = `--append-log` is allowed), and the names `allowed_egress.yaml` and
+`fallback.env` are refused as targets anywhere. All of this is checked before any lock,
+delete or write.
 
 **Preflight (`--check`).** Before burning a round, every provider is probed:
 local endpoints (LM Studio/Ollama) only need to be reachable; remote
@@ -182,7 +277,9 @@ Properties, deliberately different from the Codex path:
   (DoD, docs, a plan prompt without the attack-class questions) a reply without a
   valid verdict line, or a round-1 APPROVED with fewer than `--min-findings`
   (default 3) numbered findings, exits 3 = **invalid review**, never recorded as a
-  round. In the **attack-class modes** (`--attack-classes plan|exposure`) the
+  round. Since 2.10.0 the minimum can only be raised: `CLAUDEX_FALLBACK_MIN_FINDINGS`
+  (process environment) must be an integer of at least 3, and `--min-findings` below that
+  value is a usage error (exit 2). In the **attack-class modes** (`--attack-classes plan|exposure`) the
   complete closing block replaces the minimum count (see below).
 - **Plan-hash binding.** The SHA256 of the plan is stamped into the verdict
   header and printed with the verdict. An approval is valid for exactly that
@@ -249,8 +346,10 @@ decision table as `attack_classes.py check`:
   separate reasoning field included: a second verdict line, a finding head that only appears
   there, or an UNSAFE signal there against a visible `SAFE` makes the block incomplete
   (exit 5; exposure then logs `RESULT: UNSAFE`).
-- Plan and sent copies are read only below an allowed root, and no link below that root is
-  followed (a `.claudex-tmp` that is itself a link is refused).
+- Plan and sent copies are read only below an allowed root (see
+  [Where the configuration lives](#where-the-configuration-lives-210)), no link below that
+  root is followed (a `.claudex-tmp` that is itself a link is refused), and a hard-linked
+  input is refused.
 
 In these modes stdout carries **exactly one line**, `DECISION: <value>`, written last;
 every diagnostic — provider errors with their HTTP bodies included — goes to stderr. The
@@ -285,7 +384,7 @@ says so:
 ## Round <n> — <model> (via <reviewer>, fallback — exposure input only (exposed files, deployment config, diff), no repo access)
 ```
 
-`scripts/fallback_review.py --append-log <LOG_FILE>` writes exactly this entry
+The plugin adapter's `--append-log <LOG_FILE>` (in the review calls above) writes exactly this entry
 (header, status line with the plan hash, full critique) the moment the reply
 arrives — including **INVALID attempts**, labeled `INVALID ATTEMPT, does not
 count as a round`. **`--append-log` is required for a review run**: the flag was

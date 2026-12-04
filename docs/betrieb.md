@@ -33,8 +33,10 @@ Jede Zeile der folgenden Tabelle war einmal eine verlorene Stunde:
 | stderr in eine **Datei** | Ein abgelaufener Token liefert Exit 0, eine gültige `thread_id` und eine **leere** Verdict-Datei. Der 401 steht ausschließlich in stderr. `2>/dev/null` verschluckt genau diesen Fall. |
 | Timeout (Vorgabe 600 s) | Ein Stall soll laut scheitern statt stumm zu hängen. Über das Bash-Tool zusätzlich `timeout: 600000` setzen — der 2-Minuten-Default killt echte Reviews mittendrin. |
 | MCP-Server je Aufruf abschalten | Sie bringen für einen Review nichts und kosten Startzeit. ⛔ `-c mcp_servers="{}"` wirkt **nicht** (getestet, die Server starten trotzdem) — nur der dotted-path-Weg `-c mcp_servers.<name>.enabled=false` je Server greift. |
-| read-only hart setzen | `-s read-only` bei `exec`; beim `resume` gibt es **kein** `-s`, dort geht es nur über `-c sandbox_mode=read-only`. Jedes weitere `-c sandbox_mode` / `approval_policy` / `sandbox_permissions` wird mit Exit 2 abgewiesen. |
-| Pfadargumente einsperren | Der Wrapper löscht seine Ausgabedatei vor jedem Lauf. Ein unbegrenztes Pfadargument wäre damit ein Schreib-Primitiv auf die ganze Platte. Erlaubt sind Repo und Temp-Verzeichnis, mehr nur per `--allow-path` / `CLAUDEX_ALLOWED_PATHS`. |
+| read-only hart setzen | `-s read-only` bei `exec`; beim `resume` gibt es **kein** `-s`, dort geht es nur über `-c sandbox_mode=read-only`. |
+| `-c` nur per Erlaubnisliste (2.8.0) | Bis 2.7.3 wies eine Sperrliste einige Schlüssel ab und ließ den Rest durch: `notify` (ein Programm außerhalb der Sandbox), Provider und Base-URLs (wohin der Prompt geht), Hooks, Profile, Shell-Umgebung. Seit 2.8.0 nimmt der Wrapper genau **einen** Schlüssel an: `-c model_verbosity=<low\|medium\|high>` (ohne oder in doppelten Anführungszeichen, einmal) und gibt ihn in einer eigenen Schreibweise `model_verbosity="<v>"` an `exec` und `resume` weiter. Jeder andere `-c` endet mit Exit 2, bevor Codex gesucht wird; die Meldung nennt den Schlüssel, nie den Wert. `model_reasoning_effort` verweist auf `--effort`. |
+| Pfadargumente einsperren | Der Wrapper löscht seine Ausgabedatei vor jedem Lauf. Ein unbegrenztes Pfadargument wäre damit ein Schreib-Primitiv auf die ganze Platte. **Lesen:** Repo und Temp-Verzeichnis, mehr nur per `--allow-path` / `CLAUDEX_ALLOWED_PATHS`. **Schreiben** (`--out-file`, `--err-file`, Event-Stream, seit 2.8.0): nur `<repo>/.claudex-tmp/` (muss als echtes Verzeichnis existieren, kein Link, keine Junction), das Temp-Verzeichnis und unter POSIX ein geprüftes `CLAUDEX_SCRATCH_DIR`. Nie sonst im Repo (geprüft über die Dateiidentität, nicht nur den Pfadtext), nie eine Policy-Datei (`allowed_egress.yaml`, `fallback.env`, die Datei aus `CLAUDEX_EGRESS_ALLOWLIST`), nie die `--prompt-file`. |
+| Codex nur von vertrauenswürdigen `PATH`-Einträgen (2.8.0) | `shutil.which` durchsuchte unter Windows zuerst das Arbeitsverzeichnis (unter POSIX `.` im `PATH`): eine `codex.cmd`/`codex.exe` im geprüften Checkout lief auf dem Host, schon bei der Versionsprobe. Jetzt zählen nur voll qualifizierte `PATH`-Einträge außerhalb von Arbeitsverzeichnis und Repo (Vergleich über die Verzeichnisidentität, auch für den `realpath` jedes Treffers und von `codex.js`). Unter Windows müssen `node.exe` und `codex.exe` einen PE-Kopf haben; `codex.cmd` wird nur gefunden, nie gestartet. |
 
 Jeder Aufruf braucht seit 2.5.0 zusätzlich `--expect-workdir "$TARGET"` — die
 Zusicherung, dass die Sitzung im erwarteten Verzeichnis gestartet wurde (Details
@@ -154,8 +156,14 @@ Heredoc.
 
 `SCRATCH_DIR` ist **keine konfigurierte Größe**, sondern wird zur Laufzeit aufgelöst: das
 Scratchpad des Harness, wenn es eines stellt, sonst `<repo>/.claudex-tmp/`, im selben
-Schritt angelegt und gitignoriert. Es gehört deshalb **nicht** in die `.env` — die hält
-Reviewer-Zugänge, und zwei Quellen für dieselbe Sache driften.
+Schritt angelegt und gitignoriert. Es gehört deshalb in **keine** Konfigurationsdatei —
+zwei Quellen für dieselbe Sache driften. (Reviewer-Zugänge stehen seit 2.10.0 nicht mehr in
+einer Repo-`.env`, sondern in `~/.claudex/fallback.env`, Abschnitt 6.)
+
+Seit Wrapper 2.8.0 schreibt der Wrapper **nicht mehr irgendwo ins Repo**: Ziele im Repo sind
+nur unter einem echten `<repo>/.claudex-tmp/` erlaubt, das vorher als Verzeichnis existieren
+muss (der Wrapper legt es nicht an). Das Harness-Scratchpad liegt unter dem Temp-Verzeichnis
+und ist damit erlaubt.
 
 ⛔ **Nie `/tmp`.** Weltlesbar, also liegen Plan-Kritiken dort für jeden anderen Nutzer der
 Maschine offen; unter macOS zusätzlich ein Symlink auf `/private/tmp`, was den Abgleich
@@ -474,6 +482,16 @@ Frage, wie viele Funde man begründet zurückweisen konnte.
 | `codex login status` | `Logged in using ChatGPT` (Abo, **kein** API-Key) |
 | Python | 3.10+ für Wrapper, Drift-Prüfung und Hook |
 | Plugin | `claudex-loop@claudex-loop`, enabled |
+| `gitleaks` auf einem vertrauenswürdigen `PATH`-Eintrag | seit 2.10.0 Voraussetzung für **jeden** Fallback-Reviewer, der Daten bekommt — der Adapter scannt jede Anfrage vorher; ohne gitleaks wird nichts gesendet. Ausnahme nur ein Loopback-Profil mit `LOCAL_ONLY=1` (Abschnitt 6) |
+| `env -C` (GNU env, coreutils ≥ 8.28) | seit 2.10.0 starten die Skills Adapter und `stage-plan` mit `env -C "$TARGET" …`. Git Bash unter Windows bringt es mit (gemessen 8.32). Prüfen: `env -C / true` muss Exit 0 liefern |
+
+**macOS:** Ob das mitgelieferte BSD-`env` `-C` kennt, ist hier nicht gemessen — ältere
+Versionen kennen es nicht. Liefert `env -C / true` einen Fehler, GNU coreutils installieren
+(`brew install coreutils`) und deren `gnubin`-Verzeichnis
+(`$(brew --prefix)/opt/coreutils/libexec/gnubin`) im `PATH` **vor** `/usr/bin` eintragen, so
+dass `env` das GNU-`env` ist; danach die Probe wiederholen. Ein `cd "$TARGET" && …` vor dem
+Aufruf ist kein Ersatz: Der Guard weist Verkettung vor dem Wrapper ab, und die Skills setzen
+auf `env -C`.
 
 ⛔ **Leere Ausgabe plus Exit ≠ 0 ist weder ein Hänger noch ein Auth-Problem**, sondern ein
 totes Binary — nicht wiederholen. Exit 137 (SIGKILL) unter macOS heißt: eine alte
@@ -513,9 +531,12 @@ Wochenfenster, je `used_percent` + `resets_at`, dazu `credits.balance`. Verifizi
 27.08.2026 gegen codex-cli 0.149.1.
 
 ```bash
-python scripts/codex_usage.py            # menschenlesbar, Exit 1 ab 95 % Verbrauch
-python scripts/codex_usage.py --json     # Roh-Snapshot
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"            # menschenlesbar, Exit 1 ab 95 % Verbrauch
+python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py" --json     # Roh-Snapshot
 ```
+
+Immer die Plugin-Datei, isoliert gestartet: Seit 2.10.0 legt kein Skill mehr eine
+`tools/codex_usage.py` im geprüften Repo an oder startet sie.
 
 Der Snapshot ist so alt wie der letzte Lauf. Nach längerer Pause frischt ihn ein Ping über
 den Wrapper auf (~20k Input-Tokens, im Fenster ein Rundungsfehler).
@@ -537,11 +558,18 @@ den Wrapper auf (~20k Input-Tokens, im Fenster ein Rundungsfehler).
    dokumentierten Runden ist mehr wert als ein erzwungenes „APPROVED" von einem
    Ersatz-Reviewer, der nur abnickt.
 
-### Fallback-Reviewer über `.env`-Profile
+### Fallback-Reviewer über `~/.claudex/fallback.env`
 
 `scripts/fallback_review.py` spricht jeden OpenAI-kompatiblen Endpoint — LM Studio, Ollama,
-OpenRouter, OpenAI, Gemini (`…/v1beta/openai`), Anthropic (`api.anthropic.com/v1`). Profile
-in die **gitignorierte** `.env`, Schlüssel nach Vault-Regel nie inline:
+OpenRouter, OpenAI, Gemini (`…/v1beta/openai`), Anthropic (`api.anthropic.com/v1`). Gestartet
+wird **nur die Plugin-Datei** (`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`),
+nie eine Kopie im Repo. Profile stehen seit 2.10.0 **nur** in `~/.claudex/fallback.env`
+(Windows: `%USERPROFILE%\.claudex\fallback.env`; Vorlage: `.env.example` des Plugins). Eine
+`.env` im Repo oder Arbeitsverzeichnis liest der Adapter nicht mehr, `CLAUDEX_REVIEWERS` /
+`CLAUDEX_REVIEWER_*` aus der Prozessumgebung ignoriert er mit `NOTE:` — das geprüfte Repo
+darf nicht bestimmen, wohin der Plan geht. Schlüssel nach Vault-Regel nie inline (ein
+`…_API_KEY` in der Datei **bricht ab**), `…_API_KEY_ENV` nennt eine Variable der
+Prozessumgebung. Kein Kommentar hinter einem Wert (er würde Teil des Werts):
 
 ```text
 CLAUDEX_REVIEWERS=lmstudio,openrouter
@@ -552,7 +580,59 @@ CLAUDEX_REVIEWER_OPENROUTER_MODEL=deepseek/deepseek-r1
 CLAUDEX_REVIEWER_OPENROUTER_API_KEY_ENV=OPENROUTER_API_KEY
 ```
 
-`--list` zeigt das Konfigurierte, `--reviewer <name>` wählt, **`--check` prefligtet alle
+Angenommen werden nur `CLAUDEX_REVIEWERS` und
+`CLAUDEX_REVIEWER_<NAME>_(BASE_URL|MODEL|TEMPERATURE|MAX_TOKENS|TIMEOUT|AUTOLOAD|CONTEXT|API_KEY_ENV|LOCAL_ONLY)`;
+andere Zeilen überspringt der Adapter mit `NOTE:` (Zeile und Schlüssel, nie der Wert).
+`BASE_URL` ohne Benutzerinfo (`user:pass@`), Query oder Fragment. Gelesen wird die Datei über
+einen begrenzten Leser (kein Link/keine Junction auf dem Weg, reguläre Datei, höchstens
+64 KiB, UTF-8).
+
+**Entfernte Hosts gibt nur `~/.claudex/allowed_egress.yaml` frei** (Loopback braucht keinen
+Eintrag). Fehlt die Datei, wird jeder entfernte Host abgewiesen. Die Datei liest ein eigener,
+strenger Parser des Adapters (nur Standardbibliothek, **kein PyYAML nötig**) in genau dieser
+Form:
+
+```yaml
+version: 1
+hosts:
+  - host: openrouter.ai
+    schemes: [https]
+    why: Fallback-Reviewer bei erschoepftem Codex-Kontingent
+```
+
+Einträge mit zwei Leerzeichen unter `hosts:`, ihre Schlüssel mit vier, `schemes` als
+einzeilige Liste aus `http`/`https` (Vorgabe `[https]`), `why` optional, ganze
+Kommentarzeilen und Leerzeilen erlaubt. Abgelehnt mit Datei und Zeilennummer (nie mit Inhalt):
+Tabs, andere Einrückung, **Kommentar am Zeilenende**, Flow-Mappings, Anker/Aliase/Tags, `---`,
+Blockskalare, unbekannte oder doppelte Schlüssel, doppelter Host. `CLAUDEX_EGRESS_ALLOW`,
+`CLAUDEX_EGRESS_ALLOWLIST` und jede `config/allowed_egress.yaml` vom Review-Root bis zur
+Dateisystemwurzel **schränken nur ein** (Host muss in jeder stehen, Schemata = Schnittmenge);
+eine genannte oder vorhandene, aber unlesbare Einschränkung heißt: nichts wird gesendet.
+
+**Secret-Scan vor jedem Senden.** Der Adapter scannt genau das, was die Anfrage trägt, mit
+gitleaks und den Plugin-Regeln (`config/gitleaks.toml`). Kein gitleaks, Zeitüberschreitung,
+unlesbarer Bericht oder ein Fund → **nichts wird gesendet** (Einzelreview Exit 2, Kette:
+Profil wird mit Grund übersprungen); gemeldet werden Regel, Eingabe und Zeile, nie der Wert.
+Das gilt auch für Loopback, weil ein lokaler Dienst weiterleiten kann. Einzige Ausnahme:
+`CLAUDEX_REVIEWER_<NAME>_LOCAL_ONLY=1` in `fallback.env` **und** ein verifiziertes
+Loopback-Ziel — damit bestätigt der Nutzer, dass dieser Dienst nichts weiterleitet.
+
+**Aufruf.** Jeder Modus außer `--list` braucht `--review-root "$TARGET"` und läuft in genau
+diesem Verzeichnis, sonst Exit 2:
+
+```bash
+env -C "$TARGET" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" --review-root "$TARGET" --check
+```
+
+`--out` liegt in `<root>/.claudex-tmp/` oder im geprüften `CLAUDEX_SCRATCH_DIR`, nie sonst im
+Repo; `--append-log` muss auf `log.md` enden (nie `AGENTS.md`, `CLAUDE.md`, `CHANGELOG.md`,
+`README*`, `SKILL.md`, nichts unter `skills/`, `agents/`, `hooks/`, `.claude/`, `.codex/`).
+Eingaben mit mehr als einem Hardlink werden abgelehnt. `lms` für `AUTOLOAD` startet nur über
+einen absoluten Pfad aus einem vertrauenswürdigen `PATH`-Eintrag (unter Windows nur
+`lms.exe`).
+
+`--list` zeigt das Konfigurierte, `--reviewer <name>` wählt (nur ein Name aus
+`CLAUDEX_REVIEWERS`), **`--check` prefligtet alle
 Provider** (lokal nur Erreichbarkeit; OpenRouter echtes Restguthaben via `/credits`;
 OpenAI/Gemini/Anthropic haben keine Guthaben-API — Erschöpfung zeigt sich erst als 402/429
 bei Nutzung), **`--chain` arbeitet die `CLAUDEX_REVIEWERS`-Reihenfolge als Kette ab**,
@@ -566,7 +646,9 @@ Eigenschaften, bewusst anders als der Codex-Pfad:
   Log per `--log` inline (Ersatz für `resume`).
 - **Anti-Rubber-Stamping** — eine `VERDICT:`-Zeile ist Pflicht; in den **Legacy-Modi**
   (DoD, Docs, Plan-Prompt ohne Angriffsklassen-Fragen) gilt ein APPROVED in Runde 1 mit
-  < 3 nummerierten Befunden als **ungültiges Review** (Exit 3), nicht als Freigabe.
+  < 3 nummerierten Befunden als **ungültiges Review** (Exit 3), nicht als Freigabe. Die
+  Mindestzahl 3 lässt sich seit 2.10.0 nur anheben (`CLAUDEX_FALLBACK_MIN_FINDINGS` aus der
+  Prozessumgebung, ganze Zahl ≥ 3; `--min-findings` nicht unter diesem Wert, sonst Exit 2).
   In den **Angriffsklassen-Modi** (`--attack-classes plan|exposure`) gilt das Minimum nicht:
   Dort entscheidet der vollständige Abschlussblock `AC1`-`AC10` (bei Exposure zusätzlich
   `Checked:`) mit genau einer Urteilszeile und die gemeinsame Coverage-Prüfung
@@ -582,6 +664,32 @@ Eigenschaften, bewusst anders als der Codex-Pfad:
 - **Log-Kennzeichnung Pflicht** — `## Round <n> — <Modell> (via <reviewer>, fallback)`.
   Ein APPROVED von dort wiegt weniger als eines von Codex/terra; bei hochriskanten Plänen
   nach dem Reset eine Codex-Bestätigungsrunde nachziehen.
+
+**Bekannte Restlücken (Wrapper 2.8.0, Plugin 2.10.0)** — benannt statt überdeckt, Einzelheiten
+im Docstring von `scripts/codex_ro.py` („RESIDUAL GAPS"):
+
+- **Programmsuche des Adapters und versionierte Vorfahren.** Für `lms` und gitleaks schließt der
+  Adapter den **äußersten** Ordner mit `.git`-Eintrag über dem Review-Root aus (ein innerer Marker
+  darf die Grenze nicht verkleinern). Ist zum Beispiel das Home-Verzeichnis selbst ein git-Repo
+  (Dotfiles), werden `lms` und gitleaks darunter (`~/.lmstudio/bin`, `~/.local/bin`) nicht gefunden:
+  Es startet nichts, der Prüfer wird übersprungen. Abhilfe: die Programme außerhalb des versionierten
+  Baums installieren.
+
+- **Codex-Suche über `PATH` bleibt ungepinnt.** Arbeitsverzeichnis, Repo, `.` und relative
+  Einträge sind ausgeschlossen; ein anderer `PATH`-Eintrag, den ein Angreifer kontrolliert,
+  nicht. Zwischen Versionsprobe und Lauf beweist nichts, dass `node.exe`/`codex.js` nicht
+  ersetzt wurden.
+- **macOS/POSIX mit npm-Installation:** Der Wrapper startet das gefundene `codex`. Dessen
+  `#!/usr/bin/env node` sucht `node` wieder selbst über `PATH` — diese zweite Suche prüft der
+  Wrapper nicht (unter Windows startet er `node.exe` selbst und prüft es). Abhilfe: das
+  App-Bundle (`/Applications/ChatGPT.app/…/codex`) nutzen oder keinen beschreibbaren bzw.
+  relativen Eintrag vor dem echten `node` im `PATH` haben.
+- **Windows:** `<repo>/.claudex-tmp/` und das Temp-Verzeichnis gelten als privat, ohne dass
+  ACLs geprüft werden; zwischen Prüfung und Öffnen eines Schreibziels gibt es kein
+  `O_NOFOLLOW`. Auf Netzlaufwerken mit `st_ino == 0` zählt `.claudex-tmp` nicht als
+  Schreibwurzel (dann nur Temp).
+- **Adapter:** Weitere Ledger-Namen jenseits der Sperrliste sind Hygiene, kein Schutz; `--round`
+  ist ein Argument, das der Mensch sieht.
 
 ⛔ **Findings-Ledger-Regel (alle Skills, alle Reviewer, alle Phasen):** jede
 Reviewer-Ausgabe — Codex-Runde, Fallback-Runde (auch ein ungültiger Versuch, so
@@ -615,7 +723,13 @@ Alles **Plugin-Skills** dieses Repos, nicht user-scope installiert:
 Für alle gelten dieselben Ausfall-Szenarien wie in §6: Preflight, bei Ausfall warten /
 Fallback / geloggt überspringen. Der Adapter kann die Gate-Grammatik fahren:
 `--require-verdicts "DOD:COMPLETE|INCOMPLETE,QUALITY:ACCEPTABLE|REVISE,SECURITY:PASS|FAIL"`
-mit Spec und Diff in **einer** Eingabedatei (Fallbacks sehen nur Inline-Text). E2E getestet
+mit Spec und Diff in **einer** Eingabedatei (Fallbacks sehen nur Inline-Text). Seit 2.10.0
+entsteht diese Eingabe nur aus Kopien: Spec und DoD kopiert `attack_classes.py stage-plan`
+einzeln in einen Laufordner, den Diff baut `scripts/review_package.py` ohne die Treiber des
+Repos (`--no-ext-diff --no-textconv`, keine Hooks, `GIT_*` entfernt); Dateien mit
+Credential-Namen stehen dort nur als `excluded:`, Binärdateien und Submodule nur als
+Metadaten. Exposure-Eingaben (`code-review` 2b, `audit` 3b) kommen ebenfalls nur aus
+`stage-plan`-Kopien. E2E getestet
 27.08.2026: toter Provider übersprungen, das Ersatzmodell fand die gesäte SQL-Injection und
 fehlende Plan-Schritte (`DOD: INCOMPLETE | SECURITY: FAIL`, 3 Befunde).
 

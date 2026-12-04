@@ -13,7 +13,7 @@ py-modules = []
 
 [project]
 name = "claudex-loop"
-version = "2.9.1"
+version = "2.10.0"
 description = "Cross-model plan hardening and review for Claude Code: Claude plans, Codex attacks it read-only."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -21,12 +21,13 @@ requires-python = ">=3.10"
 
 # The host scripts are stdlib-only BY DESIGN: they are copied into other repos, where
 # `pip install` is not part of the deal. PyYAML is the single exception and it is
-# optional -- both places that want it degrade without it:
+# optional and wanted in one place only:
 #
 #   claudex_roles.py    falls back to a tiny built-in parser
-#   fallback_review.py  FAILS CLOSED. A file egress allowlist that cannot be read
-#                       refuses the request; not installing the parser does not
-#                       lift the restriction.
+#
+# fallback_review.py no longer uses it (2.10.0): the plugin starts the adapter with
+# `python -I`, which does not see a user-site PyYAML, so the egress allowlist is read
+# by the adapter's own strict stdlib parser.
 # The B2 token proxy runs inside the pinned python-test image, whose cryptography
 # dependency is also installed by the dev/test extra; it is not a host runtime dependency.
 #
@@ -37,7 +38,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-# Needed only for a FILE egress allowlist (config/allowed_egress.yaml).
+# Optional: a YAML role configuration (claudex_roles.py); not needed for the egress allowlist.
 yaml = ["PyYAML>=6.0.1"]
 # Everything the checks in .github/workflows/checks.yml run. cryptography: the B2 proxy's CA tests
 # (plan PLAN-B2-build.md approach 1); the same pin as config/sandbox/requirements-test.txt. Those

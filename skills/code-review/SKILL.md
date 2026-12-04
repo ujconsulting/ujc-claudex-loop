@@ -61,7 +61,7 @@ through ToolSearch; `claudex-reader` reached none. See `ROLES.md`.
 | `SECURITY_PREFILTER` | `on` | With `security` in `scope`: run Claude Code's `security-review` over the change **before** Codex is asked (Step 0). Advisory only — see there. `off` skips it, logged. |
 | `EXPOSURE_FILES` | from classification | Comma-list of the exposed files/components to hand the exposure pass in full. Pass it when the auto-list is wrong; the log records both. |
 
-| `SCRATCH_DIR` | harness scratchpad, else `<repo>/.claudex-tmp/` | Disposable staging for the assembled prompt, the `-o` capture and stderr. ⛔ Never `/tmp`. |
+| `SCRATCH_DIR` | harness scratchpad, else `<repo>/.claudex-tmp/` | Disposable staging for the assembled prompt, the `-o` capture and stderr. An **absolute** path: the fallback adapter and `stage-plan` accept it as `CLAUDEX_SCRATCH_DIR` only then. ⛔ Never `/tmp`. |
 
 Echo the resolved values (and the active Codex model, read from
 `~/.codex/config.toml`) before the first call.
@@ -69,10 +69,27 @@ Echo the resolved values (and the active Codex model, read from
 ### Where files go
 
 - **Durable, in the repo:** `LOG_FILE` (and `BASELINE_FILE` when one exists) — committed.
-- **Disposable, in `SCRATCH_DIR`:** the assembled prompt, the `-o` capture, the stderr
-  file and the scanner reports, named **per round** (`code-review-r<n>.txt`,
+- **Disposable, in `SCRATCH_DIR`:** the assembled prompt, the `-o` capture and the stderr
+  file, named **per round** (`code-review-r<n>.txt`,
   `verify-prompt-r<n>.txt`, `codex-stderr-r<n>.txt`). A fixed filename reused across the
   initial pass and the recheck destroys the first verdict on a failed write.
+- **Everything a bash block writes itself** — a `>` redirection, the staged copies, the
+  review packages, the check and decision outputs, the adapter's `--out` — and the
+  scanner reports (`scan-verdict.txt`, `grype.txt`, `hadolint.txt`) and the fallback's
+  `exposure-system-r<n>.txt` go into one
+  **run folder** that this review creates exclusively, once, before the first such block:
+
+  ```bash
+  : "${SCRATCH_DIR:?set SCRATCH_DIR to the absolute scratch folder of this review}"
+  REVIEW_RUN_DIR=$(mktemp -d "$SCRATCH_DIR/code-review-XXXXXXXX") || exit 2
+  echo "REVIEW_RUN_DIR=$REVIEW_RUN_DIR"
+  ```
+
+  Every Bash call is a new shell: hand `REVIEW_RUN_DIR=<path>` over by hand, like
+  `ROUND`. Never write straight into `$SCRATCH_DIR` or `.claudex-tmp/` from a block: a
+  fixed name there can be a link the reviewed repo shipped, and `: > file` would truncate
+  whatever it points at (plan 2026-12-02, F77). A fresh `mktemp -d` folder holds nothing
+  anyone else put there.
 
 ⛔ **Never `/tmp`.** World-readable, so the diff, the spec and any scanner findings sit
 where every other user on the machine can read them — and this skill deliberately puts
@@ -396,6 +413,86 @@ output. Everything else is context by path. Do NOT hand it the whole diff of a l
 change — the bounded input is what lets a stronger model run at medium effort inside
 the ceiling.
 
+⛔ **The input is built only from `stage-plan` copies** (plan 2026-12-02 D, F38): never read
+a repo file directly into the prompt, not with `cat`, not with the Read tool. Each exposed
+file and deployment file is copied by `stage-plan` into the run folder (allowed roots, no
+link below the root, no credential-like name, size limit), numbered there, and
+`review_package.py` makes one package out of those copies, the scanner output and —
+`DIFF_MODE=staged` (`git diff --cached "$BASE_REF"`) or `commits` (`"$BASE_REF"...HEAD`),
+`none` for a large change — the diff without textconv, binaries or credential-named paths.
+A file `stage-plan` refuses for a credential-like name (`.env.example`) is not sent; the
+package lists it as `excluded: <name> (credential-like name, not sent)`, so the reviewer
+knows it exists. Any other refusal ends the pass: "exposure pass incomplete"
+(`no-review`). `EXPOSURE_FILES` is the comma-list of repo-relative paths from Step 1.
+The scanner output the checklist calls inlined (items 5 and 11, AC9) goes in as
+`stage-plan` copies too: save the Step-2 reports in the run folder first —
+`scan-verdict` as `$REVIEW_RUN_DIR/scan-verdict.txt`, grype as `$REVIEW_RUN_DIR/grype.txt`,
+hadolint (all Dockerfiles) as `$REVIEW_RUN_DIR/hadolint.txt`, each only when the tool ran;
+a report that is missing is a tool that did not run, and the log says so. For `ATTEMPT=2` of the fallback, first write the earlier answer and the
+`REASON:` lines of its check to `$REVIEW_RUN_DIR/exposure-previous-r$ROUND.txt`
+(`cat <answer> "$REVIEW_RUN_DIR/exposure-check-r$ROUND-a1.txt" > ...`).
+
+```bash
+# Exposure input: stage-plan copies only, packaged by review_package.py (plan D, F38/F51).
+set -C   # noclobber: every output below is a new file; a planted name refuses (F77)
+: "${TARGET:?the review target (skill argument target=) is not handed over}"
+: "${SCRATCH_DIR:?set SCRATCH_DIR to the absolute scratch folder of this review}"
+: "${REVIEW_RUN_DIR:?set REVIEW_RUN_DIR to the run folder this review created}"
+: "${ROUND:?set ROUND to this exposure round number}"
+: "${ATTEMPT:?set ATTEMPT to the attempt number this input is for}"
+: "${DIFF_MODE:?set DIFF_MODE to staged, commits or none}"
+: "${EXPOSURE_FILES:?set EXPOSURE_FILES to the comma-list of exposed and deployment files}"
+set --
+I=0
+OLD_IFS=$IFS; IFS=,; set -f
+for F in $EXPOSURE_FILES; do
+  I=$((I + 1))
+  COPY="$REVIEW_RUN_DIR/exposure-copy-r$ROUND-a$ATTEMPT-$I.txt"
+  STAGE_OUT=$(env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" --plan "$F" --to "$COPY")
+  STAGE_EXIT=$?
+  if [ "$STAGE_EXIT" -eq 0 ]; then
+    { echo "file: $F"; awk '{ printf "%6d| %s\n", NR, $0 }' < "$COPY"; } > "$REVIEW_RUN_DIR/exposure-part-r$ROUND-a$ATTEMPT-$I.txt" || exit 2
+    set -- "$@" --part "$REVIEW_RUN_DIR/exposure-part-r$ROUND-a$ATTEMPT-$I.txt"
+  elif [ "$STAGE_EXIT" -eq 1 ] && printf '%s\n' "$STAGE_OUT" | grep -q 'reads as a credential file'; then
+    set -- "$@" --excluded "$F"
+  else
+    printf '%s\n' "$STAGE_OUT" >&2
+    echo "exposure input refused for $F: exposure pass incomplete (no-review)" >&2; exit 2
+  fi
+done
+IFS=$OLD_IFS; set +f
+for REPORT in scan-verdict grype hadolint; do
+  [ -f "$REVIEW_RUN_DIR/$REPORT.txt" ] || continue
+  env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" --plan "$REVIEW_RUN_DIR/$REPORT.txt" --to "$REVIEW_RUN_DIR/exposure-scan-r$ROUND-a$ATTEMPT-$REPORT.txt" || { echo "$REPORT report not staged: exposure pass incomplete (no-review)" >&2; exit 2; }
+  set -- "$@" --part "$REVIEW_RUN_DIR/exposure-scan-r$ROUND-a$ATTEMPT-$REPORT.txt"
+done
+if [ "$ATTEMPT" = 2 ]; then
+  [ -f "$REVIEW_RUN_DIR/exposure-previous-r$ROUND.txt" ] || { echo "ATTEMPT=2 needs exposure-previous-r$ROUND.txt" >&2; exit 2; }
+  set -- "$@" --part "$REVIEW_RUN_DIR/exposure-previous-r$ROUND.txt"
+fi
+case "$DIFF_MODE" in
+  staged)  set -- "$@" --base "${BASE_REF:?set BASE_REF}" --staged ;;
+  commits) set -- "$@" --base "${BASE_REF:?set BASE_REF}" ;;
+  none)    ;;
+  *) echo "DIFF_MODE must be staged, commits or none" >&2; exit 2 ;;
+esac
+# The report is read only when this block created it: a refused redirection (a planted
+# name, F77) leaves REPORT_MADE empty and the name is never opened (inspection R2, 25).
+REPORT_MADE=
+{ REPORT_MADE=1; python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/review_package.py" --repo "$TARGET" --out-dir "$REVIEW_RUN_DIR" \
+  --name "exposure-input-r$ROUND-a$ATTEMPT.md" "$@"; } > "$REVIEW_RUN_DIR/exposure-package-r$ROUND-a$ATTEMPT.txt"
+PACKAGE_EXIT=$?
+[ -n "$REPORT_MADE" ] || { echo "package report name exists already: exposure pass incomplete (no-review)" >&2; exit 2; }
+cat "$REVIEW_RUN_DIR/exposure-package-r$ROUND-a$ATTEMPT.txt"
+[ "$PACKAGE_EXIT" -eq 0 ] || { echo "no exposure package: exposure pass incomplete (no-review)" >&2; exit 2; }
+```
+
+The wrapper prompt `exposure-prompt-r$ROUND.txt` is the prompt below followed by the
+package `exposure-input-r$ROUND-a1.md` verbatim. For the fallback, write the prompt text
+alone — no package, no repo content — as a **new** file
+`$REVIEW_RUN_DIR/exposure-system-r$ROUND.txt` in the run folder (never under a fixed name
+directly in `$SCRATCH_DIR`, where a planted link could redirect it; plan 2026-12-02 F77).
+
 > You are the exposure reviewer. The component below faces the network: someone
 > outside this machine can send it bytes. You are read-only. Judge ONLY the inlined
 > exposed component, its deployment config and the diff — not code quality, not the
@@ -488,21 +585,22 @@ truth; whether the answers are right stays with the human at the gate):
 : "${ROUND:?set ROUND to the round number of the wrapper call this check judges}"
 : "${ATTEMPT:?set ATTEMPT to the attempt number of the wrapper call this check judges}"
 : "${WRAPPER_EXIT:?set WRAPPER_EXIT to the exit code that wrapper call returned}"
+: "${REVIEW_RUN_DIR:?set REVIEW_RUN_DIR to the run folder this review created}"
 if [ "$WRAPPER_EXIT" != 0 ]; then
   echo "wrapper exit $WRAPPER_EXIT: no exposure verdict, log INVALID" >&2; exit 2
 fi
 python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" check --mode exposure --attempt "$ATTEMPT" \
-  --answer "$SCRATCH_DIR/exposure-r$ROUND-a$ATTEMPT.txt" > "$SCRATCH_DIR/exposure-check-r$ROUND-a$ATTEMPT.txt"
+  --answer "$SCRATCH_DIR/exposure-r$ROUND-a$ATTEMPT.txt" > "$REVIEW_RUN_DIR/exposure-check-r$ROUND-a$ATTEMPT.txt"
 DECISION_EXIT=$?
 DECISION_SOURCE=check
-DECISION_OUT="$SCRATCH_DIR/exposure-check-r$ROUND-a$ATTEMPT.txt"
+DECISION_OUT="$REVIEW_RUN_DIR/exposure-check-r$ROUND-a$ATTEMPT.txt"
 ```
 
 Run the check and the `claudex-coverage-decision` block below in **one** Bash call (shell
 variables do not survive between calls). That call is a new shell, separate from the
 wrapper call: start it with `ATTEMPT=<n>` (the attempt the wrapper block just ran) and
 `WRAPPER_EXIT=<code>` (the exit code that wrapper call returned), together with
-`SCRATCH_DIR=<path>` and `ROUND=<n>` of this round; the check refuses without any of the four, and on a wrapper
+`SCRATCH_DIR=<path>`, `REVIEW_RUN_DIR=<path>` and `ROUND=<n>` of this round; the check refuses without any of the five, and on a wrapper
 exit other than 0 it stops before the checker runs. `DECISION` is the only thing the skill acts on:
 exactly one `DECISION:` line whose value fits the real exit code (`check`: `accept` only
 on 0 and with exactly one `COVERAGE: COMPLETE` line, `revise`/`rerun`/`unsafe` on 0 or 1; `adapter`: `accept` only on 0, the others on 0
@@ -753,8 +851,9 @@ gate, and leave the marker on `pending`.
 **The exact same fallback scenarios as the review loop apply** — see
 [FALLBACK.md](../../FALLBACK.md). Concretely for this gate:
 
-- **Preflight before the gate:** `python scripts/codex_usage.py` (remaining
-  5-hour/weekly windows + reset times from the local session rollouts). Exit 1
+- **Preflight before the gate:** `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"`
+  (remaining 5-hour/weekly windows + reset times from the local session rollouts), the
+  plugin's copy, isolated, never a `scripts/` or `tools/` copy of the reviewed repo. Exit 1
   → don't start; tell the user when Codex is back.
 - **Terminal-failure signals** during the gate: 429/"usage limit"/401 in the
   stderr file, or an empty output file on exit 0 twice in a row.
@@ -764,76 +863,179 @@ gate, and leave the marker on `pending`.
      gate's own prompt and verdict grammar:
 
      ```bash
-     # SPEC (+ DoD) + diff concatenated into one file = everything the
-     # reviewer needs, since fallbacks only see inlined text anyway (Step 1).
-     cat "$SPEC_FILE" > "$SCRATCH_DIR/verify-input-r$ROUND.md"
-     [ -n "$DOD_FILE" ] && cat "$DOD_FILE" >> "$SCRATCH_DIR/verify-input-r$ROUND.md"
-     { echo; echo "=== DIFF ==="; git diff "$BASE_REF"...HEAD; } >> "$SCRATCH_DIR/verify-input-r$ROUND.md"
+     # SPEC (+ DoD) + scanner reports + diff in one package = everything the reviewer
+     # needs, since fallbacks only see inlined text anyway (Step 1). Spec, DoD and the
+     # reports reach it only as stage-plan copies, the diff only through review_package.py
+     # (no textconv, no binaries, no credential-named paths) -- plan 2026-12-02 D,
+     # F21/F37/F59. The system prompt is a grading brief this block writes itself: role,
+     # dimensions and verdict grammar, NO repo content (inspection R1, finding 1). The
+     # native verify prompt of Step 2 carries spec and diff and is never handed over.
+     set -C   # noclobber: every output below is a new file; a planted name refuses (F77)
+     : "${TARGET:?the review target (skill argument target=) is not handed over}"
+     : "${SCRATCH_DIR:?set SCRATCH_DIR to the absolute scratch folder of this review}"
+     : "${REVIEW_RUN_DIR:?set REVIEW_RUN_DIR to the run folder this review created}"
+     : "${ROUND:?set ROUND to the acceptance round this fallback replaces}"
+     : "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
+     : "${SPEC_FILE:?set SPEC_FILE to the plan the work was built against}"
+     : "${BASE_REF:?set BASE_REF to the ref the change is diffed against}"
+     : "${DIFF_MODE:?set DIFF_MODE to staged (git diff --cached BASE_REF) or commits (BASE_REF...HEAD)}"
+     : "${SCOPE:?set SCOPE to the selected scopes, e.g. dod,quality,security}"
+     if [ "$DIFF_MODE" = staged ]; then
+       : "${GATE_TREE:?set GATE_TREE to the tree Step 1 pinned (git write-tree)}"
+     fi
+     # The docs threshold the native prompt uses (Parameters, default 80), validated here:
+     # a whole percent 0-100, nothing else (inspection R2, finding 27).
+     DOCSTRING_MIN="${DOCSTRING_MIN:-80}"
+     case "$DOCSTRING_MIN" in
+       *[!0-9]*) echo "DOCSTRING_MIN must be a whole percent 0-100, got: $DOCSTRING_MIN" >&2; exit 2 ;;
+     esac
+     [ "$DOCSTRING_MIN" -le 100 ] || { echo "DOCSTRING_MIN must be a whole percent 0-100, got: $DOCSTRING_MIN" >&2; exit 2; }
+     env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" \
+       --plan "$SPEC_FILE" --to "$REVIEW_RUN_DIR/spec-r$ROUND.md" || { echo "spec not staged: gate not run (no-review)" >&2; exit 2; }
+     set -- --part "$REVIEW_RUN_DIR/spec-r$ROUND.md"
+     if [ -n "${DOD_FILE:-}" ]; then
+       env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" \
+         --plan "$DOD_FILE" --to "$REVIEW_RUN_DIR/dod-r$ROUND.md" || { echo "DoD not staged: gate not run (no-review)" >&2; exit 2; }
+       set -- "$@" --part "$REVIEW_RUN_DIR/dod-r$ROUND.md"
+     fi
+     # Known debt from an audit (BASELINE_FILE), as the native prompt inlines it: a
+     # stage-plan copy in the package, and the grading rule for it in the brief below.
+     if [ -n "${BASELINE_FILE:-}" ]; then
+       env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" \
+         --plan "$BASELINE_FILE" --to "$REVIEW_RUN_DIR/baseline-r$ROUND.md" || { echo "baseline not staged: gate not run (no-review)" >&2; exit 2; }
+       set -- "$@" --part "$REVIEW_RUN_DIR/baseline-r$ROUND.md"
+     fi
+     # The Step-2 scanner reports the prompt calls "inlined", saved in the run folder;
+     # each goes in as a stage-plan copy, and a refused one ends the gate (no-review).
+     for REPORT in scan-verdict grype hadolint; do
+       [ -f "$REVIEW_RUN_DIR/$REPORT.txt" ] || continue
+       env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$TARGET" --plan "$REVIEW_RUN_DIR/$REPORT.txt" --to "$REVIEW_RUN_DIR/verify-scan-r$ROUND-$REPORT.txt" || { echo "$REPORT report not staged: gate not run (no-review)" >&2; exit 2; }
+       set -- "$@" --part "$REVIEW_RUN_DIR/verify-scan-r$ROUND-$REPORT.txt"
+     done
+     case "$DIFF_MODE" in
+       # Staged: the package must be the tree this gate pinned in Step 1 (GATE_TREE);
+       # review_package.py refuses when the index has moved since (inspection R1, finding 3).
+       staged)  set -- "$@" --base "$BASE_REF" --staged --expect-tree "$GATE_TREE" ;;
+       commits) set -- "$@" --base "$BASE_REF" ;;
+       *) echo "DIFF_MODE must be staged or commits" >&2; exit 2 ;;
+     esac
      # Build --require-verdicts FROM the selected scope. Hard-coding all five
      # rejected a perfectly good reply whenever the scope was smaller -- and the
      # default scope IS smaller (dod,quality,security), so during a Codex outage
      # the documented fallback path failed on every default run (audit 2026-08-30).
      # `case`, not `declare -A`: macOS still ships bash 3.2, which has no
      # associative arrays and would fail here with a syntax error.
+     # The same loop writes the grading brief, trimmed to the same scopes.
      REQUIRE=""
-     for s in $(echo "$SCOPE" | tr ',' ' '); do
-       case "$s" in
-         dod)      g="DOD:COMPLETE|INCOMPLETE" ;;
-         quality)  g="QUALITY:ACCEPTABLE|REVISE" ;;
-         security) g="SECURITY:PASS|FAIL" ;;
-         docs)     g="DOCS:COMPLETE|INCOMPLETE" ;;
-         tests)    g="TESTS:ADEQUATE|INSUFFICIENT" ;;
-         *) echo "unknown scope: $s" >&2; exit 2 ;;
-       esac
-       REQUIRE="${REQUIRE:+$REQUIRE,}$g"
-     done
+     {
+       echo "You are the acceptance reviewer for finished work. The user message is a review package: the plan the work was built against (and the Definition of Done when given), the scanner reports and the diff, each under its own === heading; paths listed under EXCLUDED were deliberately not sent. You see nothing else, so judge only that material. Judge ONLY the dimensions below, each in its own section, findings numbered and anchored to file:line, each with what concretely is wrong and a one-line fix. Do NOT reproduce or re-list the package; cite it and move on. Do not re-litigate plan decisions: the plan is the contract, not the defendant."
+       if [ -n "${BASELINE_FILE:-}" ]; then
+         echo "Known pre-existing findings from an earlier audit are in the package under their own heading (the baseline). They are NOT this change's fault: do not raise them again unless this change makes one measurably worse or touches the code they sit in."
+       fi
+       for s in $(echo "$SCOPE" | tr ',' ' '); do
+         case "$s" in
+           dod)      g="DOD:COMPLETE|INCOMPLETE"
+                     echo "Section DOD: walk the plan's Goal/Approach (and the Definition-of-Done list if given) item by item: implemented, partially implemented, or missing? Flag silent scope cuts AND unrequested extras. End the section with exactly 'DOD: COMPLETE' or 'DOD: INCOMPLETE'." ;;
+           quality)  g="QUALITY:ACCEPTABLE|REVISE"
+                     echo "Section QUALITY: naming, function size, duplication, dead code, error handling, magic values; documentation and comments that lie about the code are findings, style nits without consequence are not. End with exactly 'QUALITY: ACCEPTABLE' or 'QUALITY: REVISE'." ;;
+           security) g="SECURITY:PASS|FAIL"
+                     echo "Section SECURITY: authentication and per-object authorisation on every new or altered route; secrets in code, config defaults, logs, responses and URLs; injection, path traversal, SSRF, unsafe deserialisation at every input the change adds; webhook signatures verified fail-closed; bind addresses and ports; trusted-header identity shortcuts; dependency risk from the scanner reports. Say what you examined for each. End with exactly 'SECURITY: PASS' or 'SECURITY: FAIL'." ;;
+           docs)     g="DOCS:COMPLETE|INCOMPLETE"
+                     echo "Section DOCS: is every public unit the diff adds or changes documented, and does the documentation match what the code now does, in the format of the neighbouring code? Name prose (README, CLAUDE.md, runbooks, config examples) the change made stale. A docstring that describes the OLD behaviour is worse than none and is a finding. Coverage below $DOCSTRING_MIN% of new/changed public units means INCOMPLETE; above it, lying or contentless docs still mean INCOMPLETE. End with exactly 'DOCS: COMPLETE' or 'DOCS: INCOMPLETE'." ;;
+           tests)    g="TESTS:ADEQUATE|INSUFFICIENT"
+                     echo "Section TESTS: for every behaviour the diff adds or changes, is there a test that exercises it and would fail if the change were wrong? Name uncovered error paths and edge cases and assertions that cannot fail. End with exactly 'TESTS: ADEQUATE' or 'TESTS: INSUFFICIENT'." ;;
+           *) echo "unknown scope: $s" >&2; exit 2 ;;
+         esac
+         REQUIRE="${REQUIRE:+$REQUIRE,}$g"
+       done
+       echo "Finish your reply with the verdict lines for every dimension you were asked to judge, one per line, as the last non-blank lines, with no prose after them. Repeat them there even though each section already ends in its own."
+     } > "$REVIEW_RUN_DIR/verify-system-r$ROUND.txt" || exit 2
 
-     python scripts/fallback_review.py --chain --plan "$SCRATCH_DIR/verify-input-r$ROUND.md" \
-       --system-file "$SCRATCH_DIR/verify-prompt-r$ROUND.txt" \
+     # The report is read only when this block created it: a refused redirection (a planted
+     # name, F77) leaves REPORT_MADE empty and the name is never opened (inspection R2, 25).
+     REPORT_MADE=
+     { REPORT_MADE=1; python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/review_package.py" --repo "$TARGET" --out-dir "$REVIEW_RUN_DIR" \
+       --name "verify-input-r$ROUND.md" "$@"; } > "$REVIEW_RUN_DIR/verify-package-r$ROUND.txt"
+     PACKAGE_EXIT=$?
+     [ -n "$REPORT_MADE" ] || { echo "package report name exists already: gate not run (no-review)" >&2; exit 2; }
+     cat "$REVIEW_RUN_DIR/verify-package-r$ROUND.txt"
+     [ "$PACKAGE_EXIT" -eq 0 ] || { echo "no review package: gate not run (no-review)" >&2; exit 2; }
+
+     env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" --review-root "$TARGET" \
+       --chain --plan "$REVIEW_RUN_DIR/verify-input-r$ROUND.md" \
+       --system-file "$REVIEW_RUN_DIR/verify-system-r$ROUND.txt" \
        --require-verdicts "$REQUIRE" \
        --append-log "$LOG_FILE" \
-       --out "$SCRATCH_DIR/code-review-r$ROUND.txt"
+       --out "$REVIEW_RUN_DIR/code-review-r$ROUND.txt"
      ```
 
      `--append-log` is required, not optional: every fallback round is recorded,
-     valid or invalid (FALLBACK.md). And the verdict lines must CLOSE the reply —
+     valid or invalid (FALLBACK.md). It must name a `*log.md` file (the adapter refuses
+     anything else as a ledger), and with `env -C "$TARGET"` a relative `LOG_FILE` is
+     read from the review root. And the verdict lines must CLOSE the reply —
      the parser checks the last non-blank lines, not the whole text.
 
+     The brief grades like the native prompt: `DOCSTRING_MIN` (default 80, refused unless
+     a whole percent 0-100) sets the docs threshold, and a `BASELINE_FILE` goes into the
+     package as a `stage-plan` copy with the rule that its findings are not this change's
+     fault. A refused baseline means the gate did not run. The package report is read
+     only after this block created it; a name that already exists is `no-review`.
+
+     The adapter is always the plugin's file, run isolated (`-I -B`) from the review root
+     with `--review-root "$TARGET"`; it refuses any other working directory, and its
+     `--out` only in the scratch (`<root>/.claudex-tmp/` or `CLAUDEX_SCRATCH_DIR`). A
+     refused spec, a refused package or an empty diff means the gate did **not** run
+     (`no-review`), never a pass. Reviewer profiles come from `~/.claudex/fallback.env`
+     (the repo's `.env` is not read); a remote reviewer's host must be listed in
+     `~/.claudex/allowed_egress.yaml`, and environment variables or a repo
+     `config/allowed_egress.yaml` can only narrow that list. The adapter scans everything
+     it sends for secrets first and sends nothing on a hit or without scan evidence.
+
      **The exposure pass falls back through the plugin adapter only**, in its
-     attack-class mode, with its own input file per attempt (the numbered exposed files +
-     deployment config + diff; for `ATTEMPT=2` the same material plus the first answer and
-     the `REASON:` lines of its check, asking for the complete report again) and the
-     Step-2b prompt as `--system-file`:
+     attack-class mode, with its own input package per attempt — the Step-2b input block's
+     `exposure-input-r$ROUND-a$ATTEMPT.md` (for `ATTEMPT=2` built with
+     `exposure-previous-r$ROUND.txt`, the first answer and the `REASON:` lines of its check,
+     asking for the complete report again) — and the Step-2b prompt alone,
+     `$REVIEW_RUN_DIR/exposure-system-r$ROUND.txt` (Step 2b: prompt text only, no repo
+     content), as `--system-file`. The block refuses a missing brief, or one that is a link,
+     as `no-review`:
 
      <!-- claudex-exposure-fallback:begin -->
      ```bash
      # Exposure rounds never start a repo copy of the adapter (plan T29a, B.7): the adapter is
-     # the plugin file, run isolated, and only when adapter-check lets it.
-     : "${SCRATCH_DIR:?set SCRATCH_DIR to the scratch folder of this review}"
+     # the plugin file, run isolated from the review root, and only when adapter-check lets it.
+     : "${SCRATCH_DIR:?set SCRATCH_DIR to the absolute scratch folder of this review}"
+     : "${REVIEW_RUN_DIR:?set REVIEW_RUN_DIR to the run folder this review created}"
      : "${ROUND:?set ROUND to the round number of the attempt this fallback replaces}"
      : "${ATTEMPT:?set ATTEMPT to the attempt number this fallback replaces}"
      : "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
      ADAPTER="${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"
      python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo "$TARGET" || ADAPTER=
      DECISION_SOURCE=adapter
-     DECISION_OUT="$SCRATCH_DIR/exposure-decision-r$ROUND-a$ATTEMPT.txt"
+     DECISION_OUT="$REVIEW_RUN_DIR/exposure-decision-r$ROUND-a$ATTEMPT.txt"
      DECISION_EXIT=2
-     : > "$DECISION_OUT"
-     if [ -n "$ADAPTER" ]; then
-       CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --chain --attack-classes exposure --attempt "$ATTEMPT" \
-         --round "$ROUND" --plan "$SCRATCH_DIR/exposure-input-r$ROUND-a$ATTEMPT.md" \
-         --system-file "$SCRATCH_DIR/exposure-prompt-r$ROUND.txt" \
-         --append-log "$LOG_FILE" --out "$SCRATCH_DIR/exposure-fallback-r$ROUND-a$ATTEMPT.txt" > "$DECISION_OUT"
+     # Created new, never truncated: a name that already exists here -- a link or hard link
+     # leading out of the run folder (F77) -- refuses, and its target stays untouched.
+     ( set -C; : > "$DECISION_OUT" ) || { echo "decision file exists already: exposure pass incomplete (no-review)" >&2; exit 2; }
+     SYSTEM_FILE="$REVIEW_RUN_DIR/exposure-system-r$ROUND.txt"
+     if [ -n "$ADAPTER" ] && { [ ! -f "$SYSTEM_FILE" ] || [ -L "$SYSTEM_FILE" ]; }; then
+       echo "no exposure brief in the run folder: exposure pass incomplete (no-review)" >&2
+     elif [ -n "$ADAPTER" ]; then
+       env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --review-root "$TARGET" \
+         --chain --attack-classes exposure --attempt "$ATTEMPT" \
+         --round "$ROUND" --plan "$REVIEW_RUN_DIR/exposure-input-r$ROUND-a$ATTEMPT.md" \
+         --system-file "$SYSTEM_FILE" \
+         --append-log "$LOG_FILE" --out "$REVIEW_RUN_DIR/exposure-fallback-r$ROUND-a$ATTEMPT.txt" > "$DECISION_OUT"
        DECISION_EXIT=$?
      fi
      ```
      <!-- claudex-exposure-fallback:end -->
 
-     The fallback answer goes to its own file, `exposure-fallback-r$ROUND-a$ATTEMPT.txt`,
-     never to the native `exposure-r$ROUND-a$ATTEMPT.txt`: the adapter clears its `--out`
-     before preflight, so a shared path would erase the native attempt's answer that the
-     switch was made after. For `ATTEMPT=2` inline the first answer from whichever of the
-     two files attempt 1 actually wrote.
+     The fallback answer goes to its own file, `exposure-fallback-r$ROUND-a$ATTEMPT.txt` in
+     the run folder, never to the native `exposure-r$ROUND-a$ATTEMPT.txt`: the adapter clears
+     its `--out` before preflight, so a shared path would erase the native attempt's answer
+     that the switch was made after. For `ATTEMPT=2` take the first answer from whichever of
+     the two files attempt 1 actually wrote.
 
      `adapter-check` looks at the two former adapter paths of the target repo
      (`tools/fallback_review.py`, `scripts/fallback_review.py`) without running anything. On
@@ -842,8 +1044,8 @@ gate, and leave the marker on `pending`.
      disabled until you confirm the switch to the plugin adapter". The user confirms once per
      repo with the line `fallback_adapter_switch_ok: <repo realpath>` in `~/.claude/claudex.yaml`.
      The value is the fully qualified path `adapter-check` prints, compared as written (an alias confirms nothing).
-     The repo copy is never started for plan or exposure rounds; the other modes (DoD, docs) are
-     unchanged.
+     The repo copy is never started, in no mode: the DoD/docs/tests fallback above calls the
+     plugin adapter directly as well.
 
      Run the block above and then the `claudex-coverage-decision` block (Step 2b) in the same
      Bash call. The
@@ -856,12 +1058,16 @@ gate, and leave the marker on `pending`.
      prompt. Say in the log that it ran on a fallback model — the role's model choice was
      not honoured, and the gate result must say so.
 
-     `--system-file` carries the Step-2 verify prompt (trimmed to the selected
-     scopes — and trim `--require-verdicts` to the same scopes); the adapter
+     `--system-file` is the grading brief the block writes into the run folder
+     (`verify-system-r$ROUND.txt`: role, the selected scopes' sections and verdict lines,
+     the closing-block rule — no spec, no DoD, no diff, no scanner text). ⛔ Never hand the
+     Step-2 verify prompt to the adapter: it inlines spec and the unfiltered diff, and both
+     messages reach the provider, so it would bypass every exclusion of the package
+     (inspection R1, finding 1). `--require-verdicts` is built from the same scopes; the adapter
      enforces that every selected verdict line appears (missing = invalid,
      exit 3), applies the rubber-stamp gate when everything passes with zero
      findings, and binds the result to the SHA256 of the combined input.
-     `--chain` walks `CLAUDEX_REVIEWERS` with per-provider preflight, skips
+     `--chain` walks `CLAUDEX_REVIEWERS` of `~/.claudex/fallback.env` with per-provider preflight, skips
      reported, first viable provider wins. Log such rounds as
      `## Second review — <model> (via <reviewer>, fallback)` and say the gate
      ran text-only (no repo context beyond the inlined material).

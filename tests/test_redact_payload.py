@@ -24,6 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import redact_payload as rp  # noqa: E402
+from _noexec import noexec_reason  # noqa: E402
 
 # Built at runtime so this file never contains a scanner-recognisable token itself.
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -299,6 +300,97 @@ def test_trusted_which_skips_a_drive_less_path_entry(tmp_path, monkeypatch):
     kw = dict(repo_root=tmp_path / "repo", _windows=True, _cwd=str(tmp_path / "elsewhere"))
     assert rp.trusted_which("gitleaks", _path=os.path.splitdrive(str(good.parent))[1], **kw) is None
     assert rp.trusted_which("gitleaks", _path=str(good.parent), **kw) == os.path.realpath(good)
+
+
+def _scanner_decoy(directory: Path) -> Path:
+    """A gitleaks look-alike that passes every rule except the location rule: a PE header
+    on Windows, a regular executable file on POSIX."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        decoy = directory / "gitleaks.exe"
+        decoy.write_bytes(b"MZ" + b"\0" * 64)
+    else:
+        decoy = directory / "gitleaks"
+        decoy.write_bytes(b"#!/bin/sh\nexit 0\n")
+        decoy.chmod(0o755)
+    return decoy
+
+
+def _case_flipped(path: Path) -> str:
+    return "".join(c.lower() if c.isupper() else c.upper() for c in str(path))
+
+
+def _case_insensitive_volume(path: Path) -> bool:
+    flipped = _case_flipped(path)
+    if flipped == str(path):
+        return False
+    try:
+        return os.path.samefile(flipped, path)
+    except OSError:
+        return False
+
+
+def test_trusted_which_skips_the_working_directory_in_other_case(tmp_path, monkeypatch):
+    """F72 (plan B.7/H.2): `PATH` names the working directory in different case. Path text
+    differs, the directory is the same; the decoy there must not be chosen. Runs where
+    such a volume exists: Windows always, macOS on a case-insensitive volume."""
+    work = tmp_path / "Work"
+    _scanner_decoy(work / "Bin")
+    if sys.platform != "win32" and not (sys.platform == "darwin" and _case_insensitive_volume(work)):
+        pytest.skip("needs a case-insensitive volume (Windows; macOS default APFS)")
+    assert _case_insensitive_volume(work)
+    monkeypatch.chdir(work)
+    entry = _case_flipped(work / "Bin")
+    assert rp.trusted_which("gitleaks", repo_root=tmp_path / "repo", _path=entry) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the \\\\?\\ prefix exists on Windows only")
+def test_trusted_which_skips_the_working_directory_behind_a_device_prefix(tmp_path, monkeypatch):
+    """F72: a second textual alias of the same directory. `\\\\?\\D:\\x` is fully qualified,
+    survives realpath() unchanged and never shares a prefix with `D:\\x`, so a text
+    comparison let the decoy in the working directory through."""
+    work = tmp_path / "Work"
+    _scanner_decoy(work / "bin")
+    monkeypatch.chdir(work)
+    entry = "\\\\?\\" + str(work / "bin")
+    assert rp.trusted_which("gitleaks", repo_root=tmp_path / "repo", _path=entry) is None
+
+
+def test_trusted_which_skips_the_repo_root_in_other_case(tmp_path, monkeypatch):
+    """F72: the same for the repository root, the working directory being elsewhere."""
+    repo = tmp_path / "Repo"
+    _scanner_decoy(repo / "tools")
+    if sys.platform != "win32" and not (sys.platform == "darwin" and _case_insensitive_volume(repo)):
+        pytest.skip("needs a case-insensitive volume (Windows; macOS default APFS)")
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    entry = _case_flipped(repo / "tools")
+    assert rp.trusted_which("gitleaks", repo_root=repo, _path=entry) is None
+
+
+def test_trusted_which_finds_a_decoy_in_a_throwaway_path_dir(tmp_path, monkeypatch):
+    """Counter-check for F72: the identity rule must not refuse everything. A decoy in a
+    throwaway directory on PATH, outside working directory and repo, is found."""
+    decoy = _scanner_decoy(tmp_path / "throwaway" / "bin")
+    if noexec_reason(decoy.parent):
+        pytest.skip(noexec_reason(decoy.parent))
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    found = rp.trusted_which("gitleaks", repo_root=tmp_path / "repo",
+                             _path=os.pathsep.join(["", ".", str(decoy.parent)]))
+    assert found == os.path.realpath(decoy)
+
+
+def test_trusted_which_skips_a_path_dir_linked_into_the_repo(tmp_path, monkeypatch):
+    """A PATH entry outside the repo whose parent is a link into the repo: the written
+    path shares no prefix with the repo, the identity of the resolved chain does."""
+    repo = tmp_path / "repo"
+    _scanner_decoy(repo / "sub" / "bin")
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    _junction_or_link(tmp_path / "alias", repo / "sub")
+    assert rp.trusted_which("gitleaks", repo_root=repo,
+                            _path=str(tmp_path / "alias" / "bin")) is None
 
 
 def test_a_forged_placeholder_prefix_is_not_redacted_text(tmp_path):

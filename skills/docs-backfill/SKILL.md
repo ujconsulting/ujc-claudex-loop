@@ -156,9 +156,22 @@ wrapper: `python tools/codex_ro.py --prompt-file p.txt --out-file v.txt`, which
 does it the same way on Windows and macOS. Wrapper exit 3 (blind) and exit 4 (the
 read-only sandbox was not applied — see its `#   applied:` line; check `git status`) are
 an INVALID review, whatever the verdict says. Preflight the quota with
-`python scripts/codex_usage.py`; on exhaustion the user decides — wait, fallback
-via `scripts/fallback_review.py --chain --require-verdicts "DOCS:ACCURATE|INACCURATE"`,
-or skip with an explicit log entry. Never silently.
+`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"`; on exhaustion the user
+decides — wait, fallback, or skip with an explicit log entry. Never silently.
+
+The fallback runs only the **plugin** adapter, in the repo root, never a repo copy
+(plan 2026-12-02 D, H.4). Here `TARGET` names the documented path, so the review root is
+`REPO_ROOT`, the absolute path of the repo root, which must be the working directory
+itself (else exit 2). Every source file of the batch is first copied on its own into a
+run folder made with `mktemp -d "$SCRATCH_DIR/docs-backfill-XXXXXXXX"`, by
+`env -C "$REPO_ROOT" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --review-root "$REPO_ROOT" --plan <file> --to <run dir>/<n>.txt`
+(allowed roots, credential names, size); the batch input is put together from those
+copies only, never from the repo files directly. A refused file means no fallback
+review for that batch. Then:
+`env -C "$REPO_ROOT" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" --review-root "$REPO_ROOT" --chain --require-verdicts "DOCS:ACCURATE|INACCURATE" --system-file <run dir>/docs-prompt.txt --plan <run dir>/batch.txt --round <n> --append-log "$LOG_FILE" --out <run dir>/docs-verdict.txt`.
+Profiles come from `~/.claudex/fallback.env`, a remote host must be released in
+`~/.claudex/allowed_egress.yaml`; `--out` must lie in the scratch, `--append-log` must
+end in `log.md`.
 
 ### Step 6 — Arbitrate, then close
 

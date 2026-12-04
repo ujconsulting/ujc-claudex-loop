@@ -2,6 +2,8 @@
 # A copy in a target repo that matches one of these, or the plugin's current adapter,
 # is unmodified. Anything else blocks the fallback until the switch is confirmed.
 # Append the new hash on every release that changes the adapter.
+# Line format: <sha256 of the LF-normalised file> <commit or version> <date>; only the first
+# field is read. tests/test_adapter_switch.py fails while the current adapter is missing.
 2b02eee30668d2e0e60c5c2edb0a6cb3215f2454ee14f5798751a8e48e92e57d 502963b 2026-08-27
 5ecee4acbad27a0b5ed7a87fded1bee43799873a73f92860a82ea6eeb8e0cc81 7209f02 2026-08-27
 b2e4b8cd29f7ca3f42aef602bd6c014d2a6c7f99c03876997cfdad5f36d02702 d582270 2026-08-27
@@ -13,3 +15,6 @@ c285732430c9580e639eed939369dba28600a23ca00dc02be65f2eb5dd7fc7da 51f271c 2026-08
 071dfd7b4003d0e6b6096041e29f567ff65868a546a33969a85a5aef94160423 08989df 2026-08-30
 dcd133c4306f54cc742662a01a9ae709614f5dedf1ba4b9b5405915883c49762 529d4d6 2026-09-30
 1e05b980d29e752167d211fd6872e54cde074731053e2e4371b3981f770f2d8b 3f41552 2026-11-02
+9556148acd2535b4a6e0a3725017cb1399f27dabcecf6d322aff811b22f144c3 341164a 2026-12-01
+3ec07f59175198cf714a5d585f5e828bc9398aa8164bf6a12c4b30c3df940821 94fcb5c 2026-12-02
+af9455b108c9946c7f671739f2f8f19e315a4b5bb3834f5f4bcdd403675b36d8 2.10.0 2026-12-04

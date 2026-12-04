@@ -291,9 +291,11 @@ def test_deeply_nested_report_is_no_evidence(monkeypatch, tmp_path):
 # --- finding 3: the sent copy is made through the adapter's confined reader ---------
 
 def _stage(tmp_path, src, dst, scratch):
+    # Plan H.4: stage-plan runs in its review root (the repo, real path) and names it.
     env = dict(os.environ, CLAUDEX_SCRATCH_DIR=str(scratch))
+    root = os.path.realpath(tmp_path / "repo")
     return subprocess.run([sys.executable, "-I", "-B", str(SCRIPTS / "attack_classes.py"), "stage-plan",
-                           "--plan", str(src), "--to", str(dst)], cwd=tmp_path / "repo",
+                           "--plan", str(src), "--to", str(dst), "--review-root", root], cwd=root,
                           capture_output=True, timeout=60, env=env)
 
 
@@ -305,6 +307,8 @@ def staging(tmp_path):
     (tmp_path / "repo" / ".git").mkdir()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    if os.name != "nt":
+        os.chmod(scratch, 0o700)  # an accepted scratch is private (plan C.1)
     return scratch
 
 
@@ -835,7 +839,7 @@ def _status_lines(adapter):
     so two lines in one file and none in the other cannot pass as "two status lines", and an
     empty result cannot make an `all(...)` check pass vacuously."""
     log = [ln for ln in adapter.log().splitlines() if ln.startswith("_Status:")]
-    out = (adapter.tmp / "out.txt").read_text(encoding="utf-8").splitlines()
+    out = adapter.out.read_text(encoding="utf-8").splitlines()
     head = [ln for ln in out if ln.startswith("# Status:")]
     assert len(log) == 1, ("log", log)
     assert len(head) == 1, ("out", head)
@@ -980,6 +984,9 @@ def test_confined_read_refuses_a_credential_file_through_its_short_name(tmp_path
             _target, short = found
             assert not any(fr.SECRET_NAME_RE.search(p) for p in (short.name, short.stem)), short
             monkeypatch.setenv(fr.SCRATCH_DIR_ENV, str(root))
+            # Plan C.1: a scratch dir is a root only strictly below the temp dir; the
+            # volume with 8.3 names may not be the one gettempdir() points at.
+            monkeypatch.setattr(tempfile, "tempdir", str(Path(os.path.realpath(base))))
             with pytest.raises(SystemExit) as caught:
                 fr.read_confined_bytes(root / short.name, "--plan")
             assert "credential" in str(caught.value)
@@ -1394,21 +1401,35 @@ class _BrokenWriter:
         return False
 
 
+def _stage_args(tmp_path, monkeypatch, fr_mod):
+    """In-process stage-plan arguments (plan H.4/H.1): run in the review root tmp_path
+    (real path), name it, stage into <root>/.claudex-tmp/. cmd_stage_plan sets the
+    module's _REVIEW_ROOT; restored after the test."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(fr_mod, "_REVIEW_ROOT", None)
+    root = os.path.realpath(tmp_path)
+    monkeypatch.chdir(root)
+    (tmp_path / ".claudex-tmp").mkdir(exist_ok=True)
+    dst = tmp_path / ".claudex-tmp" / "plan-sent-r1.md"
+    return SimpleNamespace(plan="PLAN.md", to=str(dst), review_root=root), dst
+
+
 @pytest.mark.parametrize("fail_on", ["write", "close"])
 def test_stage_plan_failure_after_creation_refuses_and_leaves_nothing(tmp_path, monkeypatch, capsys, fail_on):
     from types import SimpleNamespace
     fr_mod = attack_classes._load("fallback_review")
     monkeypatch.setattr(fr_mod, "read_confined_bytes", lambda path, label: b"# Plan\nbody\n")
-    dst = tmp_path / "plan-sent-r1.md"
+    args, dst = _stage_args(tmp_path, monkeypatch, fr_mod)
     real_fdopen = os.fdopen
     monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: _BrokenWriter(fd, fail_on))
-    code = attack_classes.cmd_stage_plan(SimpleNamespace(plan="PLAN.md", to=str(dst)))
+    code = attack_classes.cmd_stage_plan(args)
     out = capsys.readouterr().out
     assert code != 0
     assert "STAGE: refused" in out and "STAGE: ok" not in out, out
+    assert "cannot write" in out, out  # the write failure, not a target refusal
     assert not dst.exists()
     monkeypatch.setattr(os, "fdopen", real_fdopen)
-    assert attack_classes.cmd_stage_plan(SimpleNamespace(plan="PLAN.md", to=str(dst))) == 0
+    assert attack_classes.cmd_stage_plan(args) == 0
     assert dst.read_bytes() == b"# Plan\nbody\n"
 
 
@@ -1416,7 +1437,7 @@ def test_stage_plan_cleanup_never_removes_a_file_it_did_not_create(tmp_path, mon
     from types import SimpleNamespace
     fr_mod = attack_classes._load("fallback_review")
     monkeypatch.setattr(fr_mod, "read_confined_bytes", lambda path, label: b"# Plan\n")
-    dst = tmp_path / "plan-sent-r1.md"
+    args, dst = _stage_args(tmp_path, monkeypatch, fr_mod)
 
     def swap_then_fail(fd, *a, **k):
         # Someone replaces the freshly created name before the failure is handled.
@@ -1426,8 +1447,9 @@ def test_stage_plan_cleanup_never_removes_a_file_it_did_not_create(tmp_path, mon
 
     (tmp_path / "other.md").write_bytes(b"not ours\n")
     monkeypatch.setattr(os, "fdopen", swap_then_fail)
-    code = attack_classes.cmd_stage_plan(SimpleNamespace(plan="PLAN.md", to=str(dst)))
-    assert code != 0 and "STAGE: refused" in capsys.readouterr().out
+    code = attack_classes.cmd_stage_plan(args)
+    out = capsys.readouterr().out
+    assert code != 0 and "STAGE: refused" in out and "cannot write" in out, out
     assert dst.read_bytes() == b"not ours\n"
 
 
@@ -1463,14 +1485,29 @@ def test_invalid_min_findings_env_through_the_cli_has_no_traceback(tmp_path):
     assert not (tmp_path / "LOG.md").exists()
 
 
+def _approved_with(n):
+    return "".join(f"{i}. finding number {i}: section B.{i} misses the failure path and "
+                   f"needs a test\n" for i in range(1, n + 1)) + "VERDICT: APPROVED\n"
+
+
 def test_min_findings_env_still_applies_in_legacy_mode(adapter, monkeypatch):
-    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "0")
-    adapter.replies["one"] = "Fine.\nVERDICT: APPROVED\n"
+    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "4")
+    adapter.replies["one"] = _approved_with(4)
     code, _out, _err = adapter.run()
     assert code == 0
-    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "3")
+    adapter.replies["one"] = _approved_with(3)
     code, _out, _err = adapter.run()
     assert code == 3
+
+
+def test_min_findings_env_below_three_is_a_usage_error_in_legacy_mode(adapter, monkeypatch):
+    """Plan B.8: the variable may only raise the floor of 3; 0 used to switch it off."""
+    monkeypatch.setenv("CLAUDEX_FALLBACK_MIN_FINDINGS", "0")
+    adapter.replies["one"] = "Fine.\nVERDICT: APPROVED\n"
+    with pytest.raises(SystemExit) as caught:
+        adapter.run()
+    assert caught.value.code == 2
+    assert adapter.calls == [] and adapter.log() == ""
 
 
 # --- Gate-2 DOCS-2: the exposure log heading names what was sent ---------------------

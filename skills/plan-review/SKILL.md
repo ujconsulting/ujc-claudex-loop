@@ -65,7 +65,7 @@ through ToolSearch; `claudex-reader` reached none. See `ROLES.md`.
   constraint, and it belongs in the role config too.)
 - **Echo the resolved model before Round 1** so the user can confirm, together with the
   resolved tunables. If the user objects, stop before burning a round.
-- **Sandbox flag differs between the two commands.** `codex exec` accepts `-s read-only`. `codex exec resume` does NOT — it rejects `-s` ("unexpected argument"). On resume, read-only is reachable only via `-c sandbox_mode="read-only"`, because `config.toml` may default `sandbox_mode` to `danger-full-access` (+ `approval_policy="never"`) — which would let Codex WRITE files mid-loop. Verified end-to-end on 2026-06-04. `tools/codex_ro.py` is what makes that safe rather than careful: it emits that key exactly once and refuses any caller `-c` that touches `sandbox_mode`, `approval_policy`, `profile` or `mcp_servers`.
+- **Sandbox flag differs between the two commands.** `codex exec` accepts `-s read-only`. `codex exec resume` does NOT — it rejects `-s` ("unexpected argument"). On resume, read-only is reachable only via `-c sandbox_mode="read-only"`, because `config.toml` may default `sandbox_mode` to `danger-full-access` (+ `approval_policy="never"`) — which would let Codex WRITE files mid-loop. Verified end-to-end on 2026-06-04. `tools/codex_ro.py` is what makes that safe rather than careful: it emits that key exactly once, and since 2.8.0 a caller `-c` accepts only `model_verbosity` (`low`/`medium`/`high`, once) — every other key exits 2, `sandbox_mode`, `approval_policy`, `profile` and `mcp_servers` included.
 
 ## Tunable variables (read from skill args, else default)
 
@@ -253,13 +253,15 @@ once per round** -- `ROUND=1` in the first round, one higher in each later one -
 every later block of the round sets the same `PLAN_RUN_DIR` and `ROUND` again; no block
 increments it. `stage-plan` applies the fallback adapter's source rules (allowed roots,
 credential names, size) to the live plan, creates the copy exclusively and prints its
-hash.
+hash. It runs in the review root (`env -C "$TARGET"`): `--review-root "$TARGET"` must
+name the working directory itself (else exit 2), and `--to` must lie in the scratch
+(`<repo>/.claudex-tmp/` or the accepted `CLAUDEX_SCRATCH_DIR`).
 
 ```bash
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
-CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" \
-  stage-plan --plan "$PLAN_FILE" --to "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" || exit 2
+env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" \
+  stage-plan --review-root "$TARGET" --plan "$PLAN_FILE" --to "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" || exit 2
 ```
 
 **Round 1** (creates the session — capture `THREAD_ID`). Write the prompt, with the plan
@@ -313,8 +315,8 @@ python tools/codex_ro.py --expect-workdir "$TARGET" --resume "$THREAD_ID" --mode
 The re-review prompt inlines the REVISED plan text again (same reason as Round 1) and
 asks whether the prior findings are addressed. `resume` rejects `-s`, so read-only is
 reachable only through `-c sandbox_mode` — and a later `-c` beats an earlier one, which
-is exactly why this goes through the wrapper: it emits that key once and refuses any
-caller `-c` touching the sandbox, `profile` or `mcp_servers`.
+is exactly why this goes through the wrapper: it emits that key once and accepts no
+caller `-c` but `model_verbosity`.
 
 **Each round, after Codex returns:**
 1. Read `$PLAN_RUN_DIR/codex-verdict-r$ROUND.txt`. Append to `LOG_FILE`: `## Round <n> — Codex` + the full critique.
@@ -394,14 +396,16 @@ echo "DECISION=$DECISION"
 ```
 <!-- claudex-coverage-decision:end -->
 
-**If Codex dies mid-loop (quota, credits, outage):** don't dead-end and don't retry blind — full protocol in [FALLBACK.md](../../FALLBACK.md). Check remaining quota + reset time with `python scripts/codex_usage.py` (reads Codex's local session rollouts, no API call; also run it before round 1). On a confirmed terminal failure (429/"usage limit"/401 in the stderr file, or an empty verdict file on exit 0 twice in a row), halt and let the USER choose: **wait** for the reset (resume the same `$THREAD_ID` — session memory survives), **switch** to a configured fallback reviewer (the **plugin** adapter in its attack-class mode, blocks below — any OpenAI-compatible endpoint via `.env` profiles, plan-text only, plan-hash-bound, judged by the same coverage checker and decision table; it writes the round into `LOG_FILE` itself as `## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)`, invalid attempts included). **`--append-log` is required** and `--plan` takes this round's sent copy of the resolved `PLAN_FILE`, never a literal `PLAN.md` — this line once had both wrong, so the documented escape hatch would have exited on its own argument check at the one moment it is needed. A remote reviewer also needs `CLAUDEX_EGRESS_ALLOW=<host>`; loopback profiles need nothing. Or **skip** the review with an explicit log entry and take the plan to sign-off marked **not cross-reviewed**. Never automatically, never silently.
+**If Codex dies mid-loop (quota, credits, outage):** don't dead-end and don't retry blind — full protocol in [FALLBACK.md](../../FALLBACK.md). Check remaining quota + reset time with `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"` (reads Codex's local session rollouts, no API call; also run it before round 1). On a confirmed terminal failure (429/"usage limit"/401 in the stderr file, or an empty verdict file on exit 0 twice in a row), halt and let the USER choose: **wait** for the reset (resume the same `$THREAD_ID` — session memory survives), **switch** to a configured fallback reviewer (the **plugin** adapter in its attack-class mode, blocks below — any OpenAI-compatible endpoint via the profiles in `~/.claudex/fallback.env` (a repo `.env` is no longer read), plan-text only, plan-hash-bound, judged by the same coverage checker and decision table; it writes the round into `LOG_FILE` itself as `## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)`, invalid attempts included). **`--append-log` is required** and `--plan` takes this round's sent copy of the resolved `PLAN_FILE`, never a literal `PLAN.md` — this line once had both wrong, so the documented escape hatch would have exited on its own argument check at the one moment it is needed. A remote reviewer's host must be released in `~/.claudex/allowed_egress.yaml` (`CLAUDEX_EGRESS_ALLOW`, `CLAUDEX_EGRESS_ALLOWLIST` and a repo `config/allowed_egress.yaml` can only narrow that release); loopback profiles need nothing. Or **skip** the review with an explicit log entry and take the plan to sign-off marked **not cross-reviewed**. Never automatically, never silently.
 
 The fallback round, when the user picked it:
 
 <!-- claudex-plan-fallback:begin -->
 ```bash
 # Plan rounds never start a repo copy of the adapter (plan T29a, B.7): the adapter is the
-# plugin file, run isolated, and only when adapter-check lets it.
+# plugin file, run isolated, and only when adapter-check lets it. It runs in the review
+# root: --review-root must be the working directory itself (plan 2026-12-02 H.4), and with
+# env -C a relative LOG_FILE is read from there.
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 : "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
@@ -412,9 +416,10 @@ DECISION_OUT="$PLAN_RUN_DIR/adapter-r$ROUND.txt"
 DECISION_EXIT=2
 : > "$DECISION_OUT"
 if [ -n "$ADAPTER" ]; then
-  CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
-    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" --round "$ROUND" \
-    --append-log "$LOG_FILE" --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt" > "$DECISION_OUT"
+  env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
+    --review-root "$TARGET" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" \
+    --round "$ROUND" --append-log "$LOG_FILE" \
+    --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt" > "$DECISION_OUT"
   DECISION_EXIT=$?
 fi
 ```
@@ -427,8 +432,11 @@ the decision is `no-review`, with the message "local fallback adapter is modifie
 disabled until you confirm the switch to the plugin adapter". The user confirms once per
 repo with the line `fallback_adapter_switch_ok: <repo realpath>` in `~/.claude/claudex.yaml`.
 The value is the fully qualified path `adapter-check` prints, compared as written (an alias confirms nothing).
-The repo copy is never started for plan or exposure rounds; the other modes (DoD, docs) are
-unchanged.
+The repo copy is never started, in no mode: plan and exposure rounds go through this gate,
+and the DoD and docs gates call the plugin adapter
+(`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`) directly (plan 2026-12-02 D).
+`--append-log` must name the review ledger (`*log.md`, never `AGENTS.md`, `CLAUDE.md`, a
+`SKILL.md` or a file under `skills/`, `.claude/`, `.codex/`); `--out` must lie in the scratch.
 
 Run the block above and then the `claudex-coverage-decision` block (Step 2) in the same Bash call. The adapter checks the answer itself with the same checker, writes report **and** `effective decision: <DECISION>` into one log entry and prints only `DECISION: <value>` on stdout; exit 5 = received but incomplete (`revise`), exit 2/3 = no review, no switch to the next provider. On `revise` from an incomplete block
 the log entry's status line lists **every** coverage reason; each goes into the next round
@@ -460,7 +468,7 @@ Show the SHA-256. If it prints "plan changed since the approving round", say so 
 
 - Codex is read-only EVERY round — `-s read-only` for the first call, `-c sandbox_mode="read-only"` for every resume (resume has no `-s`). It never writes. If you're tempted to give it write access, stop — that's a different skill.
 - The loop ALWAYS terminates at `MAX_ROUNDS`. No unbounded recursion.
-- **Findings ledger:** every reviewer output — each Codex round, each fallback round (valid or an INVALID attempt, labeled as such), any cold-read — is appended to `LOG_FILE` verbatim when it arrives, followed by Claude's per-finding disposition (accepted → what changed / rejected → why). Nothing about a review lives only in the chat; `scripts/fallback_review.py --append-log <LOG_FILE>` does it mechanically for fallback rounds.
+- **Findings ledger:** every reviewer output — each Codex round, each fallback round (valid or an INVALID attempt, labeled as such), any cold-read — is appended to `LOG_FILE` verbatim when it arrives, followed by Claude's per-finding disposition (accepted → what changed / rejected → why). Nothing about a review lives only in the chat; the plugin adapter's `--append-log <LOG_FILE>` does it mechanically for fallback rounds.
 - Claude is the final arbiter on every REVISE — incorporate good critiques, reject bad ones *with a reason logged*. Don't cave to Codex on everything (that defeats the cross-model check) and don't ignore it (that defeats the point).
 - Code only after human gate #2.
 - `LOG_FILE` is the deliverable — it tells the whole story of the argument. Keep it complete.

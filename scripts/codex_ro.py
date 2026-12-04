@@ -33,7 +33,16 @@ WHAT AN ACCEPTED CALL STILL CANNOT DO (audit 2026-08-30, two CRITICALs)
     - widen its own write confinement. `--allow-path` and CLAUDEX_ALLOWED_PATHS
       arrive on the same unattended approval as the call, and --out-file is
       unlinked while --err-file is truncated. They now widen READS only; write
-      targets stay in the repo and the OS temp dir, always.
+      targets stay in a real `<repo>/.claudex-tmp/`, the OS temp dir and (POSIX)
+      a verified CLAUDEX_SCRATCH_DIR, always.
+    - delete or rewrite a repo file (2.8.0, F44/F55/F68/F70). The repo itself is
+      no write root any more; a target inside the repo but outside a real
+      `.claudex-tmp/` is refused by file identity (st_dev, st_ino), also when the
+      repo sits under the temp dir or is spelled in another case. `.claudex-tmp`
+      counts only when lstat shows a plain directory that is not the repo root.
+    - delete or rewrite a policy file or its own input (2.8.0, F69): the names
+      `allowed_egress.yaml` and `fallback.env` are refused anywhere, and so is the
+      file from CLAUDEX_EGRESS_ALLOWLIST, ~/.claudex/'s two files and --prompt-file.
     - point a write target at a symlink, a directory, a device or a Windows
       junction (audit 2026-09-02: `Path.is_symlink()` alone missed junctions,
       which need no special privilege to create -- see `_is_reparse_point`),
@@ -44,9 +53,19 @@ WHAT AN ACCEPTED CALL STILL CANNOT DO (audit 2026-08-30, two CRITICALs)
     - define or re-enable an MCP server. Codex runs those as separate processes
       OUTSIDE the sandbox, so `-c mcp_servers.*` is refused like the sandbox keys,
       and so is `-c profile=` (a profile carries its own sandbox_mode).
+    - pass any other `-c` (2.8.0, T16). Until 2.7.3 a denylist refused a few keys
+      and let the rest through: `notify` (a program outside the sandbox), model
+      providers and base URLs (where the prompt goes), the shell environment,
+      telemetry, permissions, hooks, profiles, experimental keys, the alias
+      `use_legacy_landlock`, and spellings like `"sandbox_mode"`. Now exactly one
+      key is accepted, `model_verbosity` with low/medium/high (bare or in double
+      quotes, once), and Codex gets the override the wrapper built itself,
+      `model_verbosity="<v>"` -- on exec and on resume. `model_reasoning_effort`
+      is refused with a pointer to --effort. Every refusal is exit 2 and names
+      the key, never the value.
     - name an arbitrary write directory via CLAUDEX_SCRATCH_DIR on Windows (audit
-      2026-09-02, CRITICAL). Write targets there are limited to the repo, its
-      `.claudex-tmp/`, and the OS temp dir -- fixed candidates the wrapper picks
+      2026-09-02, CRITICAL). Write targets there are limited to the repo's
+      `.claudex-tmp/` and the OS temp dir -- fixed candidates the wrapper picks
       itself, never one supplied through the environment.
     - replace the Codex executable via CLAUDEX_CODEX_BIN (audit 2026-09-02,
       CRITICAL). That override is gone; only PATH lookup and the fixed macOS
@@ -141,7 +160,7 @@ WHAT 2.6.0 CHANGED (2026-09-30, plan docs/plans/2026-09-23-codex-heben-wrapper-2
       refuses a .cmd/.bat outright.
 
 ⛔ RESIDUAL GAPS, stated rather than papered over (audit 2026-09-02):
-    - On Windows, the repo, `.claudex-tmp/` and the OS temp dir are still ASSUMED
+    - On Windows, `<repo>/.claudex-tmp/` and the OS temp dir are still ASSUMED
       private, not verified -- `_is_private_dir()` cannot read a directory's
       ACL/DACL and returns True unconditionally there. A shared checkout or a
       shared temp dir on Windows is not actually screened. Closing this needs
@@ -156,7 +175,15 @@ WHAT 2.6.0 CHANGED (2026-09-30, plan docs/plans/2026-09-23-codex-heben-wrapper-2
       narrower window than before (it now needs a second attacker inside an
       already-private-assumed directory, not just an env var), not a closed one.
     - PATH-based Codex resolution is unpinned: whichever `codex`/`codex.cmd`
-      resolves first on PATH runs, and PATH itself can be attacker-influenced.
+      resolves first on a trusted PATH entry runs, and PATH itself can be
+      attacker-influenced. Since 2.8.0 (plan H.2) the working directory, the
+      repo, `.` and relative entries are excluded by directory identity, also
+      for the realpath of every hit and of codex.js (_trusted_which); a PATH
+      entry elsewhere that the attacker controls is not. On POSIX the npm
+      install's `codex` is a script with `#!/usr/bin/env node`: the wrapper
+      starts the trusted file, but `env` then looks `node` up on PATH again,
+      outside this check (on Windows the wrapper starts a checked node.exe
+      itself).
       Removing CLAUDEX_CODEX_BIN closes the environment-override door but not
       this one -- pinning PATH resolution needs a decision about what "the
       trusted Codex install" even means on a given machine, which this fix does
@@ -174,7 +201,7 @@ Exit codes:
          case: exit 0, a valid thread_id, and the 401 only in stderr
     2    refused: bad arguments, a path outside the allowed roots, a write target
          that is not a plain file, a file that cannot be read or opened, a
-         config override that would touch the sandbox or the isolation, an
+         config override off the allowlist (2.8.0: only model_verbosity), an
          output another run holds a lock on, a `.codex/config.toml` in the
          working directory or above it, or a model the installed CLI is known
          not to support (or whose CLI version cannot be read)
@@ -209,7 +236,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -218,7 +244,7 @@ import threading
 import time
 from pathlib import Path
 
-WRAPPER_VERSION = "2.7.3"
+WRAPPER_VERSION = "2.8.0"
 
 # gpt-5.6-terra was superseded by gpt-6-sol (released 2026-09-22); gpt-6-sol was
 # in turn superseded by gpt-6.1-sol (2026-10-10/11, measured on codex-cli 0.162.1:
@@ -240,7 +266,7 @@ MEASURED_CODEX_CLI = "0.162.1"
 # call (measured 2026-09-22) -- refusing up front names the fix instead.
 # gpt-6.1-sol: minimum 0.162.1, the version it was measured on (2026-10-10/11);
 # 0.156.0 answered it with HTTP 400 on 2026-10-10.
-MODEL_MIN_CLI = {"gpt-6-sol": "0.156.0", "gpt-6.1-sol": "0.162.1"}
+MODEL_MIN_CLI = {"gpt-6-sol": "0.156.0", "gpt-6.1-sol": "0.162.1", "gpt-6.2-sol": "0.172.0"}
 
 # ⛔ Read-only pins the SHELL. Everything else Codex can load runs beside it:
 # MCP servers from the user config or a trusted project's `.codex/config.toml`,
@@ -330,8 +356,21 @@ EVIDENCE_LIMIT = 64 * 1024 * 1024
 VERSION_PROBE_TIMEOUT = 10
 VERSION_PROBE_MAX_BYTES = 256
 
-# The whole point of the wrapper. Refused as `-c` overrides, including any dotted
-# child key such as `sandbox_workspace_write.network_access`.
+# 2.8.0: the ONLY `-c` override a caller may pass, with its accepted values. The
+# wrapper passes it on in the canonical form it builds itself (`key="value"`), so
+# what is checked is exactly what Codex gets. A denylist goes stale with every
+# Codex release -- aliases such as `use_legacy_landlock` show it is never done.
+# `model_reasoning_effort` is deliberately NOT here: the wrapper sets it from
+# --effort, a later `-c` would win and walk around EFFORT_CHOICES.
+ALLOWED_CONFIG_OVERRIDES = {"model_verbosity": ("low", "medium", "high")}
+
+# Documentation since 2.8.0, not the decision: ALLOWED_CONFIG_OVERRIDES decides,
+# and everything off it is refused -- among others `notify` (runs a program outside
+# the sandbox), model providers and base URLs (where the prompt goes), the shell
+# environment, telemetry (`otel`), permissions, hooks, profiles, experimental keys
+# and aliases. These keys only get the sharper message "touches the sandbox or the
+# isolation", matched after normalising quotes, whitespace and case, including any
+# dotted child key such as `sandbox_workspace_write.network_access`.
 FORBIDDEN_CONFIG_KEYS = (
     "sandbox_mode",
     "approval_policy",
@@ -630,9 +669,9 @@ def _is_private_dir(path: Path) -> bool:
     What actually protects a directory entry is the **sticky bit**. `/tmp` is
     `drwxrwxrwt`: world-writable, but only an entry's owner may rename or unlink
     it. That is the whole reason `mkdtemp` is considered safe there. So an
-    ancestor passes when it is not world-writable, OR when it is sticky and
-    owned by root or by us. The leaf itself must be ours and closed to group
-    and other.
+    ancestor must be owned by root or by us (2.8.0, A.5), and passes when it is
+    neither group- nor world-writable, OR when it is sticky. The leaf itself
+    must be ours and closed to group and other.
 
     ⛔ On Windows this is NOT a check, it is an assumption: `os.stat` reports
     0o777 for everything, so there is no cheap equivalent of the S_IWOTH test --
@@ -643,7 +682,7 @@ def _is_private_dir(path: Path) -> bool:
     predicate cannot actually distinguish a private Windows directory from a
     shared one, `allowed_roots()` below no longer feeds it a directory the
     CALLER chose (CLAUDEX_SCRATCH_DIR) on Windows -- only the fixed candidates
-    the wrapper picks itself. Those fixed candidates (the repo, its
+    the wrapper picks itself. Those fixed candidates (the repo's
     `.claudex-tmp/`, the OS temp dir) still pass through here unverified on
     Windows, which is a deliberately documented residual gap, not a fix: see
     "WHAT AN ACCEPTED CALL STILL CANNOT DO" in the module docstring.
@@ -672,18 +711,28 @@ def _is_private_dir(path: Path) -> bool:
                 return False
             continue
 
-        if not st.st_mode & stat.S_IWOTH:
-            continue  # no outsider can create or rename entries here
+        # 2.8.0 (plan 2026-12-02 A.5): every ancestor belongs to root or to us.
+        # Until then a closed (0755) ancestor of ANOTHER user passed, and a
+        # group-writable one (0770) passed too, because only S_IWOTH was asked.
+        # Neither is "no outsider can create or rename entries here": the owner
+        # of a foreign ancestor can rename it or change its mode at any time,
+        # and every group member can rename entries of a 0770 directory.
+        if st.st_uid not in (0, me):
+            return False
 
-        # World-writable AND sticky is the /tmp case, and it is safe: the sticky
-        # bit is precisely the rule that only an entry's owner (or the
-        # directory's, or root) may rename or unlink it. That is what makes
-        # mkdtemp trustworthy, and rejecting it outright — as this did until
-        # 2026-09-03 — locked out every harness scratchpad on Linux while
+        if not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            continue  # owned by root or us, and nobody else may write here
+
+        # Group- or world-writable AND sticky is the /tmp case, and it is safe:
+        # the sticky bit is precisely the rule that only an entry's owner (or
+        # the directory's, or root) may rename or unlink it. That is what makes
+        # mkdtemp trustworthy, and rejecting it outright -- as this did until
+        # 2026-09-03 -- locked out every harness scratchpad on Linux while
         # letting the same layout through on macOS, where gettempdir() happens
-        # to be a per-user path. The owner check matters: a sticky directory
-        # owned by someone else still lets its owner remove our entries.
-        if st.st_mode & stat.S_ISVTX and st.st_uid in (0, me):
+        # to be a per-user path. The owner (root or us) was checked above: a
+        # sticky directory owned by someone else still lets its owner remove
+        # our entries.
+        if st.st_mode & stat.S_ISVTX:
             continue
 
         return False
@@ -696,7 +745,10 @@ def allowed_roots(
     """Roots a path argument may point into: the repo, the OS temp dir, opt-ins.
 
     The repo, because that is the work. The temp dir, because prompt and verdict
-    files are routinely staged there.
+    files are routinely staged there. That is the READ list. Since 2.8.0 the
+    write list (`for_write=True`) no longer holds the repo: only a real
+    `<repo>/.claudex-tmp/`, the OS temp dir and a verified CLAUDEX_SCRATCH_DIR
+    (POSIX), each screened by _is_private_dir().
 
     ⛔ `for_write=True` drops the opt-ins, and that asymmetry is the whole fix from
     the audit of 2026-08-30 (CRITICAL). `--allow-path` is an ordinary flag, so it
@@ -728,7 +780,18 @@ def allowed_roots(
         # those do not exist on Windows, which is this plugin's main platform, so
         # the exposure is removed instead of raced -- a target whose parent
         # nobody else can write to has no race to lose. (2026-08-30.)
-        candidates = [repo, (repo / ".claudex-tmp"), Path(tempfile.gettempdir()).resolve()]
+        #
+        # ⛔ 2.8.0 (plan 2026-12-02 A.7, F44/F55): the repo itself is NO write
+        # root any more. It was one, so an allowlisted call could delete any
+        # file in the repo through --out-file, a policy file such as
+        # config/allowed_egress.yaml included. Only <repo>/.claudex-tmp/ stays,
+        # and only as a real directory (see _claudex_tmp_dir()). A repo that sits
+        # under the temp dir is still covered by the temp root's prefix -- that
+        # case is refused per target by check_write_targets(), by identity.
+        claudex_tmp = _claudex_tmp_dir(repo)
+        candidates = [Path(tempfile.gettempdir()).resolve()]
+        if claudex_tmp is not None:
+            candidates.insert(0, claudex_tmp)
         named = os.environ.get(SCRATCH_DIR_ENV, "").strip()
         # ⛔ Audit 2026-09-02, CRITICAL: on Windows, _is_private_dir() cannot tell
         # a genuinely private directory from a shared one -- os.stat() reports
@@ -749,7 +812,7 @@ def allowed_roots(
                 f"{SCRATCH_DIR_ENV} is ignored on Windows: this wrapper cannot verify "
                 "a directory named at runtime is actually private here (see "
                 "_is_private_dir's docstring), so it no longer trusts one as a write "
-                "root. Use the repo or its .claudex-tmp/ subdirectory instead."
+                "root. Use the repo's .claudex-tmp/ subdirectory or the OS temp dir instead."
             )
         elif named:
             candidates.append(Path(named).expanduser().resolve())
@@ -764,15 +827,16 @@ def allowed_roots(
             rejected = "\n    ".join(str(d) for d in candidates)
             hint = (
                 f"  {SCRATCH_DIR_ENV} is not accepted on Windows (see above); create "
-                "<repo>/.claudex-tmp/ or move the repo off a shared path."
+                "<repo>/.claudex-tmp/ as a real directory."
                 if os.name == "nt"
                 else f"  Set {SCRATCH_DIR_ENV} to a directory only you can write to "
-                "(and whose parents likewise), or move the repo off a shared path."
+                "(and whose parents likewise), or create <repo>/.claudex-tmp/ as a "
+                "real directory (the repo itself is no write root since 2.8.0)."
             )
             die(
-                "no usable write root: every candidate is writable by other local "
-                "users, so a target there could be swapped for a symlink between "
-                "the check and the open.\n"
+                "no usable write root: every candidate is missing, a link, or "
+                "writable by other local users, so a target there could be swapped "
+                "for a symlink between the check and the open.\n"
                 f"  rejected:\n    {rejected}\n{hint}",
                 EXIT_REFUSED,
             )
@@ -782,6 +846,135 @@ def allowed_roots(
         if raw and raw.strip():
             roots.append(Path(raw.strip()).expanduser().resolve())
     return roots
+
+
+# --- write targets by identity (2.8.0, plan 2026-12-02 A.7) -------------------------
+# The roots above are compared as path TEXT. That is not enough once the repo is no
+# write root while the temp dir still is: a repo checked out under the temp dir sits
+# inside a write root by prefix, and a case-insensitive volume has many spellings of
+# the same repo file (F68). So the repo boundary is decided by file identity.
+
+# Refused as a write target under any directory and in any case (F69): the egress
+# allowlist and the fallback profile file. Hygiene on top of the identity check below,
+# which also covers a policy file named through CLAUDEX_EGRESS_ALLOWLIST under any name.
+POLICY_FILE_NAMES = ("allowed_egress.yaml", "fallback.env")
+EGRESS_ALLOWLIST_ENV = "CLAUDEX_EGRESS_ALLOWLIST"
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    """(st_dev, st_ino) of an existing path, following links; None when it cannot be
+    read or the volume reports no file id (st_ino 0) -- an unknown identity never
+    matches anything."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not st.st_ino:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _claudex_tmp_dir(repo: Path) -> Path | None:
+    """`<repo>/.claudex-tmp` when it is usable as a write root, else None.
+
+    Only a REAL directory counts (F70): lstat must show a directory that is no link,
+    no junction and no other reparse point, and its identity must differ from the
+    repo root's. A `.claudex-tmp` junction onto the repo root would otherwise make the
+    whole repo writable again through the one exception. Missing counts as unusable;
+    the caller creates the directory, not the wrapper."""
+    candidate = repo / ".claudex-tmp"
+    try:
+        st = os.lstat(candidate)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISDIR(st.st_mode) or _is_reparse_point(candidate):
+        return None
+    own = (st.st_dev, st.st_ino) if st.st_ino else None
+    repo_id = _identity(repo)
+    if own is None or repo_id is None or own == repo_id:
+        return None
+    return candidate
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """Same file by normalised real path, or by identity when both exist."""
+    def key(p: Path) -> str:
+        try:
+            text = os.path.realpath(p)
+        except (OSError, ValueError):
+            text = os.path.abspath(p)
+        return _case_key(os.path.normcase(text))
+
+    if key(a) == key(b):
+        return True
+    ida, idb = _identity(a), _identity(b)
+    return ida is not None and ida == idb
+
+
+def _inside_repo_outside_tmp(path: Path, repo: Path, claudex_tmp: Path | None) -> bool:
+    """True when an existing ancestor of `path` is the repo root before (walking up)
+    one is the usable `.claudex-tmp`. Compared by identity (st_dev, st_ino), with the
+    normalised path text as a second key, so another spelling of the repo on a
+    case-insensitive volume is still the repo (F68)."""
+    repo_id = _identity(repo)
+    tmp_id = _identity(claudex_tmp) if claudex_tmp is not None else None
+    repo_key = _case_key(os.path.normcase(str(repo)))
+    tmp_key = _case_key(os.path.normcase(str(claudex_tmp))) if claudex_tmp is not None else None
+    for ancestor in (path, *path.parents):
+        key = _case_key(os.path.normcase(str(ancestor)))
+        ident = _identity(ancestor)
+        if tmp_key is not None and (key == tmp_key or (ident is not None and ident == tmp_id)):
+            return False
+        if key == repo_key or (ident is not None and ident == repo_id):
+            return True
+    return False
+
+
+def _policy_files() -> list[Path]:
+    """The policy files no write target may be (F69): the egress allowlist named by
+    CLAUDEX_EGRESS_ALLOWLIST and the two files under ~/.claudex/."""
+    home = Path.home() / ".claudex"
+    files = [home / "allowed_egress.yaml", home / "fallback.env"]
+    named = os.environ.get(EGRESS_ALLOWLIST_ENV, "").strip()
+    if named:
+        files.append(Path(named).expanduser())
+    return files
+
+
+def check_write_targets(
+    targets: dict[str, Path], repo: Path, prompt_file: Path | None
+) -> None:
+    """Refuse a write target the roots alone would let through (2.8.0, A.7).
+
+    Runs after resolve_in_roots() and before anything is created, locked or deleted:
+    - a policy file name (POLICY_FILE_NAMES), anywhere, in any case;
+    - a target inside the repo but outside a usable `<repo>/.claudex-tmp/`, decided
+      by identity -- also when the repo sits under the temp dir (F55, F68, F70);
+    - a target that is a policy file by path or identity (F69);
+    - a target that is the --prompt-file.
+    """
+    claudex_tmp = _claudex_tmp_dir(repo)
+    policies = _policy_files()
+    for label, path in targets.items():
+        shown = _escape_path_for_message(str(path))
+        if path.name.casefold() in POLICY_FILE_NAMES:
+            die(f"{label} names a policy file ({path.name.casefold()}); "
+                f"refusing to delete or rewrite it: {shown}", EXIT_REFUSED)
+        if _inside_repo_outside_tmp(path, repo, claudex_tmp):
+            die(
+                f"{label} lies inside the repo but outside <repo>/.claudex-tmp/: {shown}\n"
+                "  The repo is no write root (2.8.0): this file gets deleted and rewritten.\n"
+                "  Write into <repo>/.claudex-tmp/ (a real directory, no link) or the "
+                "session scratchpad.",
+                EXIT_REFUSED,
+            )
+        for policy in policies:
+            if _same_file(path, policy):
+                die(f"{label} is a policy file; refusing to delete or rewrite it: {shown}",
+                    EXIT_REFUSED)
+        if prompt_file is not None and _same_file(path, prompt_file):
+            die(f"{label} is the --prompt-file; refusing to overwrite the input: {shown}",
+                EXIT_REFUSED)
 
 
 # FILE_ATTRIBUTE_REPARSE_POINT (Windows). Set on BOTH kinds of reparse point that
@@ -1052,7 +1245,7 @@ def resolve_in_roots(raw: str, roots: list[Path], label: str, widenable: bool = 
             "  Add a root with --allow-path or CLAUDEX_ALLOWED_PATHS if that is intended."
             if widenable
             else "  Write targets cannot be widened -- that is deliberate. Choose a path\n"
-            "  inside the repo or the OS temp dir."
+            "  inside <repo>/.claudex-tmp/ or the OS temp dir."
         )
         die(
             f"{label} points outside the allowed roots: {path}\n"
@@ -1065,24 +1258,95 @@ def resolve_in_roots(raw: str, roots: list[Path], label: str, widenable: bool = 
 # --- argument construction ------------------------------------------------------
 
 
-def check_config_overrides(overrides: list[str]) -> None:
+CONFIG_KEY_RE = re.compile(r"[a-z][a-z0-9_]*")
+CONFIG_KEY_MESSAGE_MAX = 80
+
+
+def _config_key_for_message(key: str) -> str:
+    """The key as a refusal may show it: printable, ASCII-only, at most 80 characters
+    INCLUDING the "..." that marks a shortened key (inspection round 1, finding 20:
+    the suffix used to come on top, 83 characters). Shortened per character, so an
+    escape such as `\\xf6` is never cut in half. Never called with the value -- a
+    value can carry a token or a URL."""
+    def render(text: str) -> str:
+        return _escape_path_for_message(text).encode("ascii", "backslashreplace").decode("ascii")
+
+    shown = render(key[:CONFIG_KEY_MESSAGE_MAX + 1])
+    if len(key) <= CONFIG_KEY_MESSAGE_MAX and len(shown) <= CONFIG_KEY_MESSAGE_MAX:
+        return shown
+    budget = CONFIG_KEY_MESSAGE_MAX - len("...")
+    parts: list[str] = []
+    used = 0
+    for ch in key[:budget]:
+        piece = render(ch)
+        if used + len(piece) > budget:
+            break
+        parts.append(piece)
+        used += len(piece)
+    return "".join(parts) + "..."
+
+
+def check_config_overrides(overrides: list[str]) -> list[str]:
+    """2.8.0: an allowlist decides (ALLOWED_CONFIG_OVERRIDES), and what Codex gets is
+    the canonical override built here -- never the caller's text. Returns one
+    `key="value"` per accepted override; any refusal is exit 2 with an ASCII message
+    that names the (shortened, escaped) key and never the value. Order (plan A.2):
+    denylist for the sharper message, form, allowlist, value, duplicates."""
+    canonical: list[str] = []
+    seen: set[str] = set()
     for override in overrides:
-        key = override.split("=", 1)[0].strip()
+        key, has_eq, value = override.partition("=")
+        shown = _config_key_for_message(key)
+        # 1. Denylist only for the clearer message. Normalised so that `"sandbox_mode"`,
+        #    `SANDBOX_MODE` or `a . b` are named for what they are; the form check
+        #    below refuses those spellings anyway.
+        normal = "".join(ch for ch in key if ch not in "\"'" and not ch.isspace()).casefold()
         for forbidden in FORBIDDEN_CONFIG_KEYS:
-            if key == forbidden or key.startswith(forbidden + "."):
+            if normal == forbidden or normal.startswith(forbidden + "."):
                 die(
-                    f"'-c {key}' is not allowed here. This wrapper exists to nail the "
-                    f"sandbox down; whoever wants to change it calls codex directly -- "
-                    f"and answers the permission prompt.",
+                    f"'-c {shown}' is not allowed here: it touches the sandbox or the "
+                    f"isolation. This wrapper exists to nail the sandbox down; whoever "
+                    f"wants to change it calls codex directly -- and answers the "
+                    f"permission prompt.",
                     EXIT_REFUSED,
                 )
+        # 2. Form: ASCII, no control character, an `=`, and a bare lower-case key --
+        #    no strip(), no dot, no quotes, no upper case.
+        if not override.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in override):
+            die(f"'-c {shown}=...' is refused: the override must be printable ASCII "
+                f"without control characters.", EXIT_REFUSED)
+        if not has_eq:
+            die(f"'-c {shown}' is refused: expected KEY=VALUE.", EXIT_REFUSED)
+        if not CONFIG_KEY_RE.fullmatch(key):
+            die(f"'-c {shown}=...' is refused: the key must be a bare lower-case name "
+                f"([a-z][a-z0-9_]*) -- no spaces, dots, quotes or capitals.", EXIT_REFUSED)
+        # 3. Allowlist.
+        if key not in ALLOWED_CONFIG_OVERRIDES:
+            hint = ""
+            if key == "model_reasoning_effort":
+                hint = " The wrapper sets the effort itself: use --effort."
+            die(f"'-c {shown}' is refused: not on the allowlist "
+                f"({', '.join(sorted(ALLOWED_CONFIG_OVERRIDES))}).{hint}", EXIT_REFUSED)
+        # 4. Value, no strip(): exactly v or "v".
+        allowed = ALLOWED_CONFIG_OVERRIDES[key]
+        bare = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+        if bare not in allowed:
+            die(f"'-c {shown}=...' is refused: the value must be one of "
+                f"{'|'.join(allowed)}, bare or in double quotes.", EXIT_REFUSED)
+        # 5. Each key once: a later -c would silently win over an earlier one.
+        if key in seen:
+            die(f"'-c {shown}' is refused: the key is given more than once.", EXIT_REFUSED)
+        seen.add(key)
+        canonical.append(f'{key}="{bare}"')
+    return canonical
 
 
 def build_argv(args: argparse.Namespace, out_file: Path) -> list[str]:
     """The child's argv, as a LIST (no command line to inject into): the read-only pin
     (`-s` on exec, `-c sandbox_mode` on resume), the trust-check flag, the Windows
     backend, model and effort, the 2.6.0 isolation (user config, rules, web search,
-    ISOLATION_DISABLE), the caller's checked `-c` overrides, then `--json -o`. The
+    ISOLATION_DISABLE), the canonical `-c` overrides from check_config_overrides()
+    (never the caller's text), then `--json -o`. The
     prompt is not an argument; it goes over stdin."""
     argv = ["exec"]
     if args.resume:
@@ -1111,7 +1375,12 @@ def build_argv(args: argparse.Namespace, out_file: Path) -> list[str]:
     argv += ["--ignore-user-config", "--ignore-rules", "-c", 'web_search="disabled"']
     for feature in ISOLATION_DISABLE:
         argv += ["--disable", feature]
-    for override in args.config:
+    # 2.8.0: only the canonical overrides check_config_overrides() built, never the
+    # caller's text -- the same path for exec and resume.
+    canonical = getattr(args, "config_canonical", None)
+    if canonical is None:
+        canonical = check_config_overrides(args.config)
+    for override in canonical:
         argv += ["-c", override]
     argv += ["--json", "-o", str(out_file)]
     # No prompt argument: `codex exec` reads the instructions from stdin when none
@@ -1173,6 +1442,157 @@ def bundled_codex() -> str | None:
     return None
 
 
+# --- Trusted program search (plan H.2, F32/F52/F72) ----------------------------------
+# The next three functions are a VERBATIM COPY of redact_payload._real,
+# redact_payload.fully_qualified and redact_payload.trusted_which (plan B.7); only the
+# name of the last one differs (`_trusted_which`). Copied, not imported: the copies in
+# the wrapper, the adapter and redact_payload must stay one rule, and
+# tests/test_codex_ro_trusted_search.py compares them byte for byte with the source.
+# Change the source first, then copy it here again.
+
+
+def _real(path) -> str:
+    """Where `path` leads. Part of the copy set of trusted_which (plan B.7): uses only `os`."""
+    return os.path.realpath(os.path.abspath(str(path)))
+
+
+def fully_qualified(path: str, _nt: bool | None = None) -> bool:
+    """A path that names one place regardless of the current directory AND drive.
+
+    Windows: a drive or UNC share followed by a separator (`C:\\x`, `\\\\srv\\share\\x`,
+    also the device forms `\\\\?\\C:\\x` and `\\\\?\\UNC\\srv\\share\\x`, whose first two
+    components are non-empty). `ntpath.isabs()` is not enough: up to Python 3.12 it
+    accepts the drive-less `\\x`, which then resolves against whatever drive is current
+    (inspection round 2, R2-16). `C:x` is drive-relative and refused too. POSIX: a
+    leading `/`. `_nt` lets tests apply the Windows rule on any host; the default
+    follows os.name. Uses nothing but `os`, so the wrapper and the adapter can copy it
+    verbatim (plan B.7)."""
+    if not ((os.name == "nt") if _nt is None else _nt):
+        return path.startswith("/")
+    p = path.replace("/", "\\")
+    if len(p) >= 2 and p[1] == ":" and p[0].isascii() and p[0].isalpha():
+        return p[2:3] == "\\"
+    if p.startswith("\\\\"):
+        parts = p[2:].split("\\", 2)  # server, share, rest
+        return len(parts) == 3 and bool(parts[0]) and bool(parts[1])
+    return False
+
+
+def _trusted_which(name: str, *, repo_root, _windows: bool | None = None,
+                  _path: str | None = None, _cwd: str | None = None) -> str | None:
+    """Find a scanner binary without letting the reviewed repo or the working directory
+    choose it (plan T29a, D.12; plan B.7/H.2, finding F72).
+
+    `shutil.which` searches the current directory on Windows with Python 3.10/3.11 and
+    follows the Windows search rule from 3.12 on; a `gitleaks.bat` planted in a repo
+    would run on the host. So: only PATH entries that are fully qualified (on Windows
+    with a drive or UNC share, see fully_qualified) and not `.`.
+
+    "Inside the repo or the working directory" is decided by DIRECTORY IDENTITY
+    `(st_dev, st_ino)`, not by path text: path text has aliases a string comparison
+    cannot see (other case on a case-insensitive volume, `\\\\?\\C:\\x`, a loopback UNC
+    share, links). An entry is dropped when any directory on its ancestor chain -- as
+    written and as resolved -- has the identity of `repo_root` or the working directory;
+    a hit is dropped likewise for the ancestor chain of its realpath. An ancestor whose
+    identity cannot be read reliably (stat error, `st_ino == 0`) drops the entry: fail
+    closed. A working directory or repo root that cannot be measured refuses the whole
+    search (returns None); one that does not exist contains nothing.
+
+    Windows: only a native `<name>.exe` with a PE header (`MZ`); `.bat`, `.cmd`, `.ps1`
+    and every other PATHEXT hit are refused, because Windows starts batch files through
+    the shell. POSIX: a regular executable file. `repo_root` is required and never
+    derived from the working directory. Returns the realpath or None.
+
+    Self-contained on purpose: it uses only `os`, `stat` and the helpers _real and
+    fully_qualified (both use only `os`), so codex_ro.py and fallback_review.py -- the
+    adapter runs with `-I` and cannot import this module -- copy these three functions
+    verbatim (plan B.7)."""
+    if repo_root is None:
+        raise TypeError("trusted_which() needs repo_root: the reviewed repository")
+
+    def identity(path):
+        """(st_dev, st_ino) of what `path` leads to; None if not measurable."""
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return (st.st_dev, st.st_ino) if st.st_ino else None
+
+    def chain_hits(path, forbidden) -> bool:
+        """True if `path` or an ancestor has a forbidden identity or cannot be measured."""
+        current = path
+        for _ in range(4096):
+            ident = identity(current)
+            if ident is None or ident in forbidden:
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+        return True
+
+    windows = (os.name == "nt") if _windows is None else _windows
+    forbidden = set()
+    for root in (_cwd if _cwd is not None else os.getcwd(), str(repo_root)):
+        try:
+            st = os.stat(root)
+        except FileNotFoundError:
+            continue  # a directory that does not exist contains nothing
+        except (OSError, ValueError):
+            return None
+        if not st.st_ino:
+            return None  # no reliable identity: nothing can be shown to lie outside
+        forbidden.add((st.st_dev, st.st_ino))
+    entries = (os.environ.get("PATH", "") if _path is None else _path).split(os.pathsep)
+    candidate_name = name if (not windows or name.lower().endswith(".exe")) else name + ".exe"
+    for entry in entries:
+        entry = entry.strip().strip('"')
+        if not entry or entry == "." or not fully_qualified(entry):
+            continue
+        # Both the entry as written and where it leads: os.stat follows every link on
+        # the written chain, the realpath chain covers a link whose parent is elsewhere.
+        written = os.path.abspath(entry)
+        directory = _real(written)
+        if chain_hits(written, forbidden) or chain_hits(directory, forbidden):
+            continue
+        candidate = os.path.join(directory, candidate_name)
+        try:
+            st = os.stat(candidate)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        resolved = _real(candidate)
+        if chain_hits(os.path.dirname(resolved), forbidden):
+            continue
+        if windows:
+            if not resolved.lower().endswith(".exe"):
+                continue  # a link named gitleaks.exe that leads to a .bat is a .bat
+            try:
+                with open(resolved, "rb") as fh:
+                    if fh.read(2) != b"MZ":
+                        continue
+            except OSError:
+                continue
+        elif not os.access(resolved, os.X_OK):
+            continue
+        return resolved
+    return None
+
+
+def _trusted_file_in(directory, name: str, *, repo_root, cwd) -> str | None:
+    """The realpath of `directory/name` if it is a regular file whose directory -- as
+    written and as resolved -- and whose realpath lie outside the repo and the working
+    directory, else None. For the two files of the npm layout that are not themselves
+    a native `.exe` (the starter `codex.cmd`, which is never started, only located, and
+    `codex.js`, which node reads): _trusted_which restricted to that one directory
+    with the POSIX file rule. On Windows `os.access(X_OK)` only asks whether the file
+    exists, so the rule there is "a regular file"; the .exe/PE rule does not apply
+    because neither file is started by the OS loader."""
+    return _trusted_which(name, repo_root=repo_root, _windows=False,
+                          _path=str(directory), _cwd=cwd)
+
+
 def _refuse_batch(launch: list[str]) -> list[str]:
     """Belt for every path that resolves a launch: a batch file is never started."""
     if Path(launch[0]).suffix.lower() in (".cmd", ".bat"):
@@ -1183,25 +1603,46 @@ def _refuse_batch(launch: list[str]) -> list[str]:
     return launch
 
 
-def _node_launch(starter: Path) -> list[str] | None:
+def _node_launch(starter: Path, *, repo_root, cwd) -> list[str] | None:
     """[node.exe, codex.js] for an npm starter `codex.cmd`, or None.
 
     The starter does nothing but run `node.exe` (the one beside it, else the one on
     PATH) with `node_modules/@openai/codex/bin/codex.js` from its own directory;
     this is that, minus cmd.exe. None when the script or node cannot be found --
     the caller then tries the next source and in the end refuses.
+
+    2.8.0 (plan H.2, F52): `starter` is the realpath of a trusted PATH hit. Both files
+    are checked like it: codex.js by its realpath (a junction from the npm folder into
+    the repo is refused), node.exe beside it or from PATH by _trusted_which (native
+    .exe with a PE header, outside repo and working directory). An untrusted node.exe
+    beside the starter falls back to a trusted one on PATH, as the starter itself does
+    when there is none beside it.
     """
-    script = starter.parent / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-    if not script.is_file():
+    script_dir = starter.parent / "node_modules" / "@openai" / "codex" / "bin"
+    script = _trusted_file_in(script_dir, "codex.js", repo_root=repo_root, cwd=cwd)
+    if not script:
         return None
-    beside = starter.parent / "node.exe"
-    node = str(beside) if beside.is_file() else shutil.which("node.exe")
+    node = (_trusted_which("node.exe", repo_root=repo_root, _path=str(starter.parent), _cwd=cwd)
+            or _trusted_which("node.exe", repo_root=repo_root, _cwd=cwd))
     if not node:
         return None
-    return _refuse_batch([node, str(script)])
+    return _refuse_batch([node, script])
 
 
-def find_codex() -> list[str]:
+def find_codex(repo_root=None, cwd: str | None = None) -> list[str]:
+    """The launch list of the Codex to start, from trusted PATH entries only (2.8.0,
+    plan H.2): never from the working directory, the repo, `.` or a relative entry,
+    and never a hit whose realpath lies there (_trusted_which). `cwd` defaults to the
+    current directory, `repo_root` to the git root above it, else the cwd. All checks
+    run here, so before the version probe. Refuses with EXIT_NO_CODEX."""
+    if cwd is None:
+        cwd = os.getcwd()
+    if repo_root is None:
+        try:
+            resolved = Path(cwd).resolve()
+        except OSError:
+            resolved = Path(cwd)
+        repo_root = _repo_root(resolved) or resolved
     # ⛔ There used to be a CLAUDEX_CODEX_BIN override here: any existing file
     # named through that variable was launched as "Codex", no further check.
     # Audit 2026-09-02, CRITICAL: this wrapper is meant to be allowlisted for
@@ -1221,9 +1662,13 @@ def find_codex() -> list[str]:
     # "RESIDUAL GAPS" in the module docstring). A user whose PATH is wrong and
     # who is not on macOS has to fix PATH now; there is no environment escape
     # hatch left, on purpose.
+    #
+    # ⛔ 2.8.0 (plan H.2, F32): no shutil.which. It searched the current directory
+    # first on Windows (and `.` in PATH on POSIX), so a `codex.cmd`/`codex.exe`
+    # planted in the reviewed checkout ran on the host -- the version probe first.
 
     if os.name != "nt":
-        found = shutil.which("codex")
+        found = _trusted_which("codex", repo_root=repo_root, _cwd=cwd)
         if found:
             return [found]
     else:
@@ -1231,13 +1676,16 @@ def find_codex() -> list[str]:
         # which re-reads its arguments -- the list this wrapper builds would not
         # reach Codex unchanged (reported as critical in a consumer repo). The npm
         # starter `codex.cmd` only calls `node.exe` with the package's `codex.js`,
-        # so the wrapper starts exactly that itself.
-        starter = shutil.which("codex.cmd")
+        # so the wrapper starts exactly that itself. The starter is only located,
+        # never started, so it is searched with the file rule (`_windows=False`, see
+        # _trusted_file_in) over the trusted PATH entries; what is started is a
+        # checked node.exe and codex.js, or a checked codex.exe.
+        starter = _trusted_which("codex.cmd", repo_root=repo_root, _windows=False, _cwd=cwd)
         if starter:
-            launch = _node_launch(Path(starter))
+            launch = _node_launch(Path(starter), repo_root=repo_root, cwd=cwd)
             if launch:
                 return launch
-        found = shutil.which("codex.exe")
+        found = _trusted_which("codex.exe", repo_root=repo_root, _cwd=cwd)
         if found:
             return _refuse_batch([found])
 
@@ -2258,7 +2706,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", metavar="THREAD_ID", help="continue an existing Codex session")
     parser.add_argument("--prompt", help="the prompt; prefer --prompt-file for longer texts")
     parser.add_argument("--prompt-file", help="file whose content is the prompt; wins over --prompt")
-    parser.add_argument("--out-file", required=True, help="target file for Codex's last message (-o)")
+    parser.add_argument("--out-file", required=True, help="target file for Codex's last message (-o); deleted first, so "
+                        "it must lie in <repo>/.claudex-tmp/ or the OS temp dir, never "
+                        "elsewhere in the repo (2.8.0)")
     parser.add_argument(
         "--err-file",
         help="target file for stderr; default is next to --out-file. NEVER route this to "
@@ -2274,7 +2724,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         metavar="KEY=VALUE",
-        help="extra codex -c override; sandbox/approval keys are refused with exit 2",
+        help="extra codex -c override, allowlist only (2.8.0): model_verbosity=low|medium|high, "
+        "bare or in double quotes, once. Passed on as model_verbosity=\"<v>\". Every other "
+        "key is refused with exit 2; for the effort use --effort.",
     )
     parser.add_argument(
         "--allow-path",
@@ -2318,8 +2770,8 @@ def main(argv: list[str] | None = None) -> int:
     documented in the module docstring; never raises a traceback."""
     args = parse_args(argv)
 
-    # 1. Refuse anything that would touch the sandbox or the approval policy.
-    check_config_overrides(args.config)
+    # 1. Refuse every -c off the allowlist; keep the canonical form for build_argv().
+    args.config_canonical = check_config_overrides(args.config)
     if not MODEL_RE.match(args.model):
         die(
             f"--model may only contain letters, digits, dot, underscore and dash: {args.model!r}",
@@ -2421,6 +2873,7 @@ def main(argv: list[str] | None = None) -> int:
     # 3. The prompt. Read as UTF-8 explicitly: relying on the platform default means
     #    cp1252 on Windows, which mangles every non-ASCII prompt.
     prompt = args.prompt
+    prompt_file: Path | None = None
     if args.prompt_file:
         prompt_file = resolve_in_roots(args.prompt_file, read_roots, "--prompt-file")
         if not prompt_file.is_file():
@@ -2433,14 +2886,22 @@ def main(argv: list[str] | None = None) -> int:
     if not prompt or not prompt.strip():
         die("neither --prompt nor --prompt-file provided (or the prompt is empty).", EXIT_REFUSED)
 
-    launch = find_codex()
+    # 3a. The write targets by identity, before Codex is even looked for (2.8.0, A.7):
+    #     no repo file outside <repo>/.claudex-tmp/, no policy file, not the prompt.
+    stream_file = Path(str(out_file) + ".stream.json")
+    check_write_targets(
+        {"--out-file": out_file, "--err-file": err_file, "the event stream": stream_file},
+        repo_root or resolved_cwd,
+        prompt_file,
+    )
+
+    launch = find_codex(repo_root or resolved_cwd, cwd)
     executable = launch[-1]
     # One probe of the SAME resolved launch the run will start (A3). A model with a
     # known minimum is refused here, before any file is created or deleted.
     cli_version = probe_cli_version(launch)
     check_model_cli(args.model, cli_version)
     argv_child = build_argv(args, out_file)
-    stream_file = Path(str(out_file) + ".stream.json")
 
     # Three separate files, and they must stay separate: pointing --err-file at
     # --out-file makes each truncate the other, and the answer file would end up

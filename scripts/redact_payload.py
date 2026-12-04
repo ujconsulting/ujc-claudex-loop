@@ -29,7 +29,6 @@ Messages are ASCII only.
 from __future__ import annotations
 
 import json
-import ntpath
 import os
 import re
 import secrets
@@ -95,75 +94,119 @@ def _checked_report(data, returncode: int) -> list[dict]:
     return data
 
 
-def _within(child: str, parent: str) -> bool:
-    try:
-        return os.path.commonpath([os.path.normcase(child), os.path.normcase(parent)]) == \
-            os.path.normcase(parent)
-    except ValueError:
-        return False
-
-
 def _real(path) -> str:
+    """Where `path` leads. Part of the copy set of trusted_which (plan B.7): uses only `os`."""
     return os.path.realpath(os.path.abspath(str(path)))
 
 
 def fully_qualified(path: str, _nt: bool | None = None) -> bool:
     """A path that names one place regardless of the current directory AND drive.
 
-    Windows: a drive or UNC share followed by a separator (`C:\\x`, `\\\\srv\\share\\x`).
-    `ntpath.isabs()` is not enough: up to Python 3.12 it accepts the drive-less `\\x`,
-    which then resolves against whatever drive is current (inspection round 2, R2-16).
-    `C:x` is drive-relative and refused too. POSIX: a leading `/`. `_nt` lets tests
-    apply the Windows rule on any host; the default follows os.name."""
-    if (os.name == "nt") if _nt is None else _nt:
-        drive, rest = ntpath.splitdrive(path)
-        return bool(drive) and rest[:1] in ("\\", "/")
-    return path.startswith("/")
+    Windows: a drive or UNC share followed by a separator (`C:\\x`, `\\\\srv\\share\\x`,
+    also the device forms `\\\\?\\C:\\x` and `\\\\?\\UNC\\srv\\share\\x`, whose first two
+    components are non-empty). `ntpath.isabs()` is not enough: up to Python 3.12 it
+    accepts the drive-less `\\x`, which then resolves against whatever drive is current
+    (inspection round 2, R2-16). `C:x` is drive-relative and refused too. POSIX: a
+    leading `/`. `_nt` lets tests apply the Windows rule on any host; the default
+    follows os.name. Uses nothing but `os`, so the wrapper and the adapter can copy it
+    verbatim (plan B.7)."""
+    if not ((os.name == "nt") if _nt is None else _nt):
+        return path.startswith("/")
+    p = path.replace("/", "\\")
+    if len(p) >= 2 and p[1] == ":" and p[0].isascii() and p[0].isalpha():
+        return p[2:3] == "\\"
+    if p.startswith("\\\\"):
+        parts = p[2:].split("\\", 2)  # server, share, rest
+        return len(parts) == 3 and bool(parts[0]) and bool(parts[1])
+    return False
 
 
 def trusted_which(name: str, *, repo_root, _windows: bool | None = None,
                   _path: str | None = None, _cwd: str | None = None) -> str | None:
     """Find a scanner binary without letting the reviewed repo or the working directory
-    choose it (plan T29a, D.12).
+    choose it (plan T29a, D.12; plan B.7/H.2, finding F72).
 
     `shutil.which` searches the current directory on Windows with Python 3.10/3.11 and
     follows the Windows search rule from 3.12 on; a `gitleaks.bat` planted in a repo
     would run on the host. So: only PATH entries that are fully qualified (on Windows
-    with a drive or UNC share, see fully_qualified), not `.`, and not
-    inside `repo_root` or the current directory; a hit whose realpath lies inside either
-    is dropped too. Windows: only a native `<name>.exe` with a PE header (`MZ`); `.bat`,
-    `.cmd`, `.ps1` and every other PATHEXT hit are refused, because Windows starts batch
-    files through the shell. POSIX: a regular executable file. `repo_root` is required
-    and never derived from the working directory. Returns the realpath or None."""
+    with a drive or UNC share, see fully_qualified) and not `.`.
+
+    "Inside the repo or the working directory" is decided by DIRECTORY IDENTITY
+    `(st_dev, st_ino)`, not by path text: path text has aliases a string comparison
+    cannot see (other case on a case-insensitive volume, `\\\\?\\C:\\x`, a loopback UNC
+    share, links). An entry is dropped when any directory on its ancestor chain -- as
+    written and as resolved -- has the identity of `repo_root` or the working directory;
+    a hit is dropped likewise for the ancestor chain of its realpath. An ancestor whose
+    identity cannot be read reliably (stat error, `st_ino == 0`) drops the entry: fail
+    closed. A working directory or repo root that cannot be measured refuses the whole
+    search (returns None); one that does not exist contains nothing.
+
+    Windows: only a native `<name>.exe` with a PE header (`MZ`); `.bat`, `.cmd`, `.ps1`
+    and every other PATHEXT hit are refused, because Windows starts batch files through
+    the shell. POSIX: a regular executable file. `repo_root` is required and never
+    derived from the working directory. Returns the realpath or None.
+
+    Self-contained on purpose: it uses only `os`, `stat` and the helpers _real and
+    fully_qualified (both use only `os`), so codex_ro.py and fallback_review.py -- the
+    adapter runs with `-I` and cannot import this module -- copy these three functions
+    verbatim (plan B.7)."""
     if repo_root is None:
         raise TypeError("trusted_which() needs repo_root: the reviewed repository")
+
+    def identity(path):
+        """(st_dev, st_ino) of what `path` leads to; None if not measurable."""
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return (st.st_dev, st.st_ino) if st.st_ino else None
+
+    def chain_hits(path, forbidden) -> bool:
+        """True if `path` or an ancestor has a forbidden identity or cannot be measured."""
+        current = path
+        for _ in range(4096):
+            ident = identity(current)
+            if ident is None or ident in forbidden:
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+        return True
+
     windows = (os.name == "nt") if _windows is None else _windows
-    repo, cwd = _real(repo_root), _real(_cwd if _cwd is not None else os.getcwd())
+    forbidden = set()
+    for root in (_cwd if _cwd is not None else os.getcwd(), str(repo_root)):
+        try:
+            st = os.stat(root)
+        except FileNotFoundError:
+            continue  # a directory that does not exist contains nothing
+        except (OSError, ValueError):
+            return None
+        if not st.st_ino:
+            return None  # no reliable identity: nothing can be shown to lie outside
+        forbidden.add((st.st_dev, st.st_ino))
     entries = (os.environ.get("PATH", "") if _path is None else _path).split(os.pathsep)
     candidate_name = name if (not windows or name.lower().endswith(".exe")) else name + ".exe"
     for entry in entries:
         entry = entry.strip().strip('"')
         if not entry or entry == "." or not fully_qualified(entry):
             continue
-        # Both the entry as written and where it leads: a repo-owned PATH entry that is
-        # a link to elsewhere still lets the repo nominate the scanner.
+        # Both the entry as written and where it leads: os.stat follows every link on
+        # the written chain, the realpath chain covers a link whose parent is elsewhere.
         written = os.path.abspath(entry)
-        raw_roots = (os.path.abspath(str(repo_root)),
-                     os.path.abspath(_cwd if _cwd is not None else os.getcwd()))
-        if any(_within(written, root) for root in (repo, cwd) + raw_roots):
-            continue
-        directory = _real(entry)
-        if _within(directory, repo) or _within(directory, cwd):
+        directory = _real(written)
+        if chain_hits(written, forbidden) or chain_hits(directory, forbidden):
             continue
         candidate = os.path.join(directory, candidate_name)
         try:
             st = os.stat(candidate)
-        except OSError:
+        except (OSError, ValueError):
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
         resolved = _real(candidate)
-        if _within(resolved, repo) or _within(resolved, cwd):
+        if chain_hits(os.path.dirname(resolved), forbidden):
             continue
         if windows:
             if not resolved.lower().endswith(".exe"):

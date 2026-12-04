@@ -40,6 +40,9 @@ class _InDir:
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
+        # 2.8.0: the cwd (repo) is no write root; outputs of main() go to a real .claudex-tmp/.
+        self.out = self.dir / ".claudex-tmp"
+        self.out.mkdir()
         self.previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, self.previous)
@@ -68,7 +71,11 @@ class CleanupOnAnyRefusalTests(_InDir, unittest.TestCase):
     what this call itself created."""
 
     def test_a_later_refusal_removes_the_directories_this_call_created(self):
-        with _Run() as run, \
+        """The refusal must be the injected one on the SECOND target, after the first
+        created fresh/ -- since 2.8.0 a target in the repo outside .claudex-tmp/ is
+        refused before any directory exists, which would pass without the cleanup."""
+        err = io.StringIO()
+        with _Run() as run, unittest.mock.patch.object(sys, "stderr", err), \
                 unittest.mock.patch.object(codex_ro, "prepare_write_target",
                                            wraps=codex_ro.prepare_write_target) as prep:
             calls = {"n": 0}
@@ -83,8 +90,15 @@ class CleanupOnAnyRefusalTests(_InDir, unittest.TestCase):
 
             prep.side_effect = second_target_refused
             with self.assertRaises(SystemExit):
-                codex_ro.main(["--prompt", "x", "--out-file", "fresh/o.txt", "--err-file", "e.txt"])
-        self.assertFalse((self.dir / "fresh").exists())
+                # --model: the fake CLI reports 0.156.0, which the default model refuses
+                # before any target is prepared -- this test never reached its cleanup.
+                codex_ro.main(["--prompt", "x", "--model", "gpt-6-sol",
+                               "--out-file", ".claudex-tmp/fresh/o.txt",
+                               "--err-file", ".claudex-tmp/e.txt"])
+        self.assertIn("--err-file refused for the test", err.getvalue())
+        self.assertEqual(calls["n"], 2, "both targets reached preparation")
+        self.assertNotIn("inside the repo", err.getvalue())
+        self.assertFalse((self.out / "fresh").exists())
         self.assertEqual(run.calls, [])
 
     def test_a_directory_that_already_existed_is_never_reported_as_created(self):
@@ -205,7 +219,7 @@ class BoundedReadsThroughMainTests(_InDir, unittest.TestCase):
                 _Run(stream=THREAD + TURN + ANSWER * 50 + DONE), \
                 unittest.mock.patch.object(sys, "stdout", out), \
                 unittest.mock.patch("builtins.open", counting_open):
-            code = codex_ro.main(["--prompt", "x", "--out-file", "o.txt"])
+            code = codex_ro.main(["--prompt", "x", "--out-file", ".claudex-tmp/o.txt"])
         self.assertEqual(code, codex_ro.EXIT_BLIND)
         self.assertTrue(sizes, "the stream was read through the bounded reader")
         self.assertTrue(all(0 < s <= 401 for s in sizes), sizes[:5])

@@ -21,8 +21,13 @@ Plan-hash binding: the SHA256 of the plan file is stamped into the verdict
 header. A verdict is only valid for exactly that plan state; editing the plan
 afterwards self-demotes the approval.
 
-Configuration is environment-driven (process env, plus a `.env` file in the
-working directory if present). Reviewers are named profiles:
+Reviewer profiles live in ONE place: `~/.claudex/fallback.env`, read by a bounded
+reader (no link or reparse point on the way, regular file, at most 64 KiB, strict
+UTF-8). A `.env` in the working directory is never opened -- the repo under review
+does not get to say where the plan goes -- and profile variables in the process
+environment are ignored with a NOTE. Only profile keys are taken from the file;
+key VALUES come from the process environment only, named by `..._API_KEY_ENV`.
+Reviewers are named profiles:
 
     CLAUDEX_REVIEWERS=lmstudio,openrouter          # chain order, first = default
     CLAUDEX_REVIEWER_LMSTUDIO_BASE_URL=http://127.0.0.1:1234/v1
@@ -33,22 +38,25 @@ working directory if present). Reviewers are named profiles:
 
 Any OpenAI-compatible endpoint works: LM Studio, Ollama, OpenRouter, OpenAI,
 Google Gemini (…/v1beta/openai) and Anthropic (api.anthropic.com/v1) included.
-See .env.example for ready-made profiles.
+See .env.example for ready-made profiles (copy them into ~/.claudex/fallback.env).
 
-Egress, in three tiers — plain http reaches loopback only in all of them. The
+Egress (2.10.0, plan 2026-12-02 B.2/B.3) — plain http reaches loopback only. The
 plan and the whole review log travel in that request, so the old rule ("no
 cleartext *if a key is set*") had it backwards and left keyless endpoints
 unprotected.
 
-1. Nothing configured: the scheme rule alone. Stdlib-only, the default.
-2. CLAUDEX_EGRESS_ALLOW=host,host — an exact-match host list. No wildcards and
-   no suffixes: `api.openai.com.attacker.test` ends in an allowed name.
-3. A file allowlist — CLAUDEX_EGRESS_ALLOWLIST=<path>, or `config/allowed_egress.yaml`
-   at the repo root, whose mere presence is the opt-in. Per-host schemes and a
-   place to write down WHY a host is listed. **Fail-closed:** if the file is
-   named but missing, unparseable, or PyYAML is not installed, nothing is sent.
-   Not installing the parser does not lift the restriction. This is the only
-   tier that needs a dependency, and only for whoever chooses it.
+1. Release: a remote host is sent to ONLY if it is listed in the user's
+   `~/.claudex/allowed_egress.yaml` (per-host schemes, a place to write down WHY).
+   No such file: no remote reviewer. Exact host match, no wildcards or suffixes:
+   `api.openai.com.attacker.test` ends in an allowed name.
+2. Narrowing: CLAUDEX_EGRESS_ALLOW=host,host, CLAUDEX_EGRESS_ALLOWLIST=<path> and
+   every `config/allowed_egress.yaml` from the review root up to the filesystem
+   root can only REMOVE hosts or schemes -- the host must be in every source.
+   None of them releases anything; a repo cannot widen what the user allowed.
+**Fail-closed:** a file that is named but missing, unreadable or refused by the
+strict parser means nothing is sent. The parser is part of this file (stdlib
+only, no PyYAML), so it also works under `python -I`. Before anything is sent the
+request is scanned with gitleaks; only LOCAL_ONLY=1 on a loopback target skips it.
 
 Preflight (`--check`, and automatically per provider in `--chain`): local
 endpoints (127.0.0.1/localhost) only need to be reachable; remote providers
@@ -58,13 +66,17 @@ GET /credits. OpenAI/Gemini/Anthropic expose no balance endpoint: exhaustion
 there only shows up as HTTP 429/402 on use, which the chain treats as
 terminal for that provider and moves on.
 
-Usage:
-    python scripts/fallback_review.py --plan PLAN.md [--reviewer NAME | --chain]
+Usage (always the plugin copy, started in the review root, which --review-root names):
+    env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" \
+      python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" --review-root "$TARGET" \
+        --plan PLAN.md [--reviewer NAME | --chain]
         [--log PLAN-REVIEW-LOG.md] [--round N] [--out verdict.txt]
         [--min-findings 3] [--require-verdicts NAME:PASS|OTHER,...]
-        [--system-file prompt.txt] --append-log PLAN-REVIEW-LOG.md [--list] [--check]
-    python scripts/fallback_review.py --plan PLAN.md --append-log LOG.md
+        [--system-file prompt.txt] --append-log PLAN-REVIEW-LOG.md [--check]
+    env -C "$TARGET" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" \
+        --review-root "$TARGET" --plan PLAN.md --append-log LOG.md
         --attack-classes plan|exposure [--attempt 1|2] [--system-file prompt.txt] ...
+    python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" --list   (no root needed)
 
 Modes. Legacy (default VERDICT grammar or --require-verdicts): the reply must end in
 its verdict line(s), and round 1 needs --min-findings numbered findings for a passing
@@ -726,30 +738,142 @@ def coverage_decision(mode, coverage, answer, attempt=1):
     return "no-review", 2
 
 
-def load_dotenv(path=".env"):
-    """Minimal .env loader — process env wins over file values."""
-    if not os.path.exists(path):
-        return
+# Reviewer profiles: ONE source, the user's own file (plan 2026-12-02, B.1). The `.env`
+# of the working directory used to be loaded into os.environ, so the repo under review
+# could name the endpoint that received the plan, the log and a key. It is not opened
+# any more, and profile variables in the process environment no longer count either.
+PROFILE_FILE_RELATIVE = ".claudex/fallback.env"
+PROFILE_FILE_SHOWN = "~/.claudex/fallback.env"
+POLICY_FILE_MAX_BYTES = 64 * 1024
+_PROFILE_KEY_RE = re.compile(
+    r"CLAUDEX_REVIEWERS|CLAUDEX_REVIEWER_[A-Z0-9_]+?_(?:BASE_URL|MODEL|TEMPERATURE|MAX_TOKENS|"
+    r"TIMEOUT|AUTOLOAD|CONTEXT|API_KEY_ENV|API_KEY|LOCAL_ONLY)")
+_PROFILES = None  # {key: value} from the user file; loaded once per process
+# The checked --review-root (plan H.4): the working directory, alias-free, set once per
+# process by _main / stage-plan. Policy chain, read roots and write roots derive from it.
+_REVIEW_ROOT = None
+
+
+def _read_policy_file(base, relative):
+    """Text of `base/relative`, or None when it -- or a directory on the way -- is absent.
+
+    The bounded reader of plan B.4, shared by every policy file. It walks from `base`
+    component by component with _open_confined(): no component may be a link, a
+    junction or another reparse point, and a redirection is refused before its target
+    is touched. The leaf must be a regular file (no FIFO, no device), is opened
+    O_NOFOLLOW|O_NONBLOCK where the platform has them, and the open handle must be the
+    file that was checked (st_dev/st_ino). At most POLICY_FILE_MAX_BYTES, strict UTF-8
+    (a leading BOM is tolerated). Every refusal is an InputRefused that names the path
+    and the reason -- never a byte of the content. Absence counts only while the file is
+    still being looked for: an open that fails after the leaf passed its check (the file
+    removed in between included) is a refusal, so a found narrowing cannot drop out."""
+    parts = tuple(p for p in str(relative).replace("\\", "/").split("/") if p)
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"_read_policy_file: bad relative path {relative!r}")
+    # The base is trusted (the user's home): canonicalize it, so a home reached through
+    # a link is not mistaken for a planted redirection below it.
+    root = Path(os.path.realpath(str(base)))
+    shown = root.joinpath(*parts)
+    label = "policy file"
     try:
-        with open(path, encoding="utf-8-sig") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, _, value = line.partition("=")
-                key, value = key.strip(), value.strip().strip('"').strip("'")
-                os.environ.setdefault(key, value)
-    except OSError:
-        pass
+        fd, st = _open_confined(root, parts, label, shown, max_bytes=POLICY_FILE_MAX_BYTES)
+    except InputRefused as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
+    chunks, total = [], 0
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            raise InputRefused(f"{label}: {shown} changed between the check and the read; refusing.")
+        while total <= POLICY_FILE_MAX_BYTES:
+            chunk = os.read(fd, POLICY_FILE_MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError as exc:
+        raise InputRefused(f"{label}: cannot read {shown}: {exc.strerror or type(exc).__name__}") from exc
+    finally:
+        os.close(fd)
+    if total > POLICY_FILE_MAX_BYTES:
+        raise InputRefused(f"{label}: {shown} is over the {POLICY_FILE_MAX_BYTES}-byte ceiling; "
+                           "refusing.")
+    try:
+        return b"".join(chunks).decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise InputRefused(f"{label}: {shown} is not valid UTF-8 (at byte {exc.start}); "
+                           "refusing.") from None
+
+
+def _note(message):
+    sys.stderr.write("NOTE: " + _ascii(message, 400) + "\n")
+
+
+def _load_profiles():
+    """{key: value} of the accepted profile lines of ~/.claudex/fallback.env.
+
+    Only CLAUDEX_REVIEWERS and CLAUDEX_REVIEWER_<NAME>_<FIELD> are taken; any other line
+    is skipped with a NOTE that names line number and key, never the value. Nothing goes
+    into os.environ. Raises InputRefused when the file exists but cannot be read safely."""
+    ignored = [k for k in os.environ
+               if k.upper() == "CLAUDEX_REVIEWERS" or k.upper().startswith("CLAUDEX_REVIEWER_")]
+    if ignored:
+        _note(f"{len(ignored)} reviewer profile variable(s) in the process environment "
+              f"(CLAUDEX_REVIEWERS / CLAUDEX_REVIEWER_*) ignored; reviewer profiles come "
+              f"from {PROFILE_FILE_SHOWN}")
+    text = _read_policy_file(Path.home(), PROFILE_FILE_RELATIVE)
+    store, seen = {}, {}
+    if text is None:
+        return store
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            _note(f"{PROFILE_FILE_SHOWN} line {number}: not KEY=VALUE, skipped")
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not _PROFILE_KEY_RE.fullmatch(key):
+            _note(f"{PROFILE_FILE_SHOWN} line {number}: {_ascii(key, 60)} is not a reviewer "
+                  "profile key, skipped (a key value belongs in the process environment, "
+                  "named by CLAUDEX_REVIEWER_<NAME>_API_KEY_ENV)")
+            continue
+        if key in seen:
+            _note(f"{PROFILE_FILE_SHOWN} line {number}: {key} repeats line {seen[key]}; "
+                  "the later line wins")
+        seen[key] = number
+        store[key] = value.strip().strip('"').strip("'")
+    return store
+
+
+def _profile_store():
+    global _PROFILES
+    if _PROFILES is None:
+        _PROFILES = _load_profiles()
+    return _PROFILES
+
+
+def _no_reviewers_hint():
+    """The only place a working-directory `.env` is mentioned: it is not read."""
+    if os.path.lexists(".env"):
+        return f"\nNOTE: ./.env is no longer read; reviewer profiles live in {PROFILE_FILE_SHOWN}"
+    return ""
+
+
+def _flag(raw):
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def reviewer_names():
-    names = [n.strip() for n in os.environ.get("CLAUDEX_REVIEWERS", "").split(",") if n.strip()]
+    store = _profile_store()
+    names = [n.strip() for n in store.get("CLAUDEX_REVIEWERS", "").split(",") if n.strip()]
     if names:
         return names
     # No explicit order: derive from any configured profile blocks.
     found = set()
-    for key in os.environ:
+    for key in store:
         m = re.match(r"CLAUDEX_REVIEWER_([A-Z0-9_]+)_BASE_URL$", key)
         if m:
             found.add(m.group(1).lower())
@@ -758,16 +882,29 @@ def reviewer_names():
 
 def profile(name):
     prefix = "CLAUDEX_REVIEWER_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper() + "_"
+    store = _profile_store()
 
     def get(suffix, default=None):
-        return os.environ.get(prefix + suffix, default)
+        return store.get(prefix + suffix, default)
 
     base_url = get("BASE_URL")
     model = get("MODEL")
     if not base_url or not model:
         raise SystemExit(
             f"Reviewer '{name}' is not configured: set {prefix}BASE_URL and "
-            f"{prefix}MODEL (env or .env). See .env.example.")
+            f"{prefix}MODEL in {PROFILE_FILE_SHOWN}. See .env.example.")
+    # B.9: scheme, host, port and path only. User info would put a credential into a
+    # file and into every message that shows the URL; a query or fragment has no
+    # business in an API base either. The message never repeats the URL.
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        raise SystemExit(f"Reviewer '{name}': {prefix}BASE_URL is not a valid URL.") from None
+    if "@" in parts.netloc or parts.query or parts.fragment or "?" in base_url or "#" in base_url:
+        raise SystemExit(
+            f"Reviewer '{name}': {prefix}BASE_URL carries user info, a query or a fragment. "
+            f"Give only scheme, host, port and path; a key goes in the variable named by "
+            f"{prefix}API_KEY_ENV.")
     api_key = get("API_KEY")
     key_env = get("API_KEY_ENV")
     if api_key:
@@ -785,7 +922,7 @@ def profile(name):
                 "but that variable is empty. Refusing to call without the key.")
     base_url = base_url.rstrip("/")
     try:
-        check_egress(base_url)
+        check_egress(base_url, review_root=_REVIEW_ROOT)
     except (EgressDenied, AllowlistUnreadable) as exc:
         raise SystemExit(f"Reviewer '{name}': {exc}") from exc
 
@@ -806,8 +943,13 @@ def profile(name):
         "max_tokens": num("MAX_TOKENS", "8192", int),
         "timeout": num("TIMEOUT", "1800", int),
         # Opt-in, local endpoints only: ask the runtime to load the model first.
-        "autoload": (get("AUTOLOAD", "") or "").strip().lower() in ("1", "true", "yes", "on"),
+        "autoload": _flag(get("AUTOLOAD")),
         "context": num("CONTEXT", "32768", int),
+        # The user's own statement that this endpoint forwards nothing (plan B.11). Only
+        # read here; what it may switch off is decided where the scan runs. Exactly "1"
+        # (plan B.11): true/yes/on -- AUTOLOAD's truth values -- do not waive the scan
+        # (inspection R1 finding 9).
+        "local_only": (get("LOCAL_ONLY") or "").strip() == "1",
     }
 
 
@@ -845,6 +987,20 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 LMS_TIMEOUT = 30
 LMS_LOAD_TIMEOUT = 600
 
+# Plan B.8: the legacy rubber-stamp floor. CLAUDEX_FALLBACK_MIN_FINDINGS and
+# --min-findings can raise it, nothing lowers it.
+MIN_FINDINGS_FLOOR = 3
+
+# Plan B.11: the secret scan over everything a request carries. The rules are the
+# plugin's own, next to THIS file -- never a repository .gitleaks.toml or .gitleaksignore.
+# Same flags and the same reading of exit code and report as `attack_classes.py
+# scan-verdict`; copied, not imported, because the adapter runs with `-I`.
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+GITLEAKS_CONFIG = _PLUGIN_ROOT / "config" / "gitleaks.toml"
+GITLEAKS_IGNORE = _PLUGIN_ROOT / "config" / "gitleaksignore.empty"
+SCAN_EXIT = 99
+SCAN_TIMEOUT = 300
+
 # The only /models failures that mean "this compat layer has no such route"
 # rather than "this provider is broken".
 COMPAT_TOLERATED_CODES = frozenset({404, 405})
@@ -861,9 +1017,14 @@ EXPOSURE_FALLBACK_LABEL = ("fallback — exposure input only (exposed files, dep
 EGRESS_ALLOW_ENV = "CLAUDEX_EGRESS_ALLOW"
 EGRESS_FILE_ENV = "CLAUDEX_EGRESS_ALLOWLIST"
 
-# Looked for from the repo root when no file is named explicitly. Its mere
-# presence is the opt-in: a repo that ships this file means the rule.
-DEFAULT_ALLOWLIST_RELATIVE = os.path.join("config", "allowed_egress.yaml")
+# Plan 2026-12-02, B.2/B.3: remote hosts are RELEASED only by the user's own file.
+# Everything else -- the two variables above and every config/allowed_egress.yaml from
+# the review root up to the filesystem root -- only NARROWS that release. A repo file used
+# to be the release itself, so the repo under review chose the plan's receiver.
+USER_ALLOWLIST_RELATIVE = ".claudex/allowed_egress.yaml"
+USER_ALLOWLIST_SHOWN = "~/.claudex/allowed_egress.yaml"
+DEFAULT_ALLOWLIST_RELATIVE = "config/allowed_egress.yaml"
+_ALLOWED_SCHEMES = ("http", "https")
 
 
 class EgressDenied(Exception):
@@ -875,7 +1036,7 @@ class AllowlistUnreadable(Exception):
 
     Deliberately distinct from EgressDenied and deliberately fatal: "I cannot
     tell whether this is allowed" must not degrade into "go ahead". A missing
-    file, broken YAML or a missing parser all land here.
+    file, an unreadable file and a list the strict parser refuses all land here.
     """
 
 
@@ -890,71 +1051,311 @@ def _repo_root(start=None):
         here = parent
 
 
-def _allowlist_source():
-    """Where the host allowlist comes from: (path, explicit) or (None, False).
-
-    Resolved at call time, not as a default argument — a module-level default
-    binds at import and cannot be redirected in a test.
-    """
-    named = os.environ.get(EGRESS_FILE_ENV, "").strip()
-    if named:
-        return named, True
-    root = _repo_root()
-    if root:
-        candidate = os.path.join(root, DEFAULT_ALLOWLIST_RELATIVE)
-        if os.path.exists(candidate):
-            return candidate, False
-    return None, False
+class _ListProblem(ValueError):
+    """One refusal of the allowlist parser: a problem text that never quotes the file."""
 
 
-def _yaml_module():
-    """Imported here, not at module scope: the parser is only needed by whoever
-    actually keeps a file allowlist. Everyone else stays stdlib-only."""
+_ALLOWLIST_ROOT_KEYS = ("version", "hosts")
+_ALLOWLIST_ENTRY_KEYS = ("host", "schemes", "why")
+_ALLOWLIST_KEY_RE = re.compile(r"([a-z]+):(?: (.*))?\Z")
+_ALLOWLIST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+# Characters that open YAML syntax this format does not have when they start a plain
+# value: tags, anchors, aliases, block scalars, flow collections, reserved indicators.
+_PLAIN_FORBIDDEN_START = frozenset("!&*|>{}[]%@`#,")
+# Plain words a YAML reader turns into null or a boolean: never a host here.
+_YAML_NON_STRINGS = frozenset({"null", "~", "true", "false", "yes", "no", "on", "off", "y", "n"})
+
+
+def _is_list_control(char):
+    code = ord(char)
+    return code < 32 or 0x7F <= code <= 0x9F or char in "  ﻿"
+
+
+def _allowlist_key(fragment):
+    """(key, raw value or None) of `key: value`; _ListProblem for anything else."""
+    match = _ALLOWLIST_KEY_RE.match(fragment)
+    if match is None:
+        if fragment.startswith("<<"):
+            raise _ListProblem("merge keys are not allowed")
+        if fragment[:1] in ("'", '"'):
+            raise _ListProblem("quoted keys are not allowed")
+        if fragment[:1] == "?":
+            raise _ListProblem("complex keys are not allowed")
+        if fragment[:1] in ("{", "["):
+            raise _ListProblem("flow collections are not allowed")
+        if fragment[:1] in ("&", "*", "!"):
+            raise _ListProblem("anchors, aliases and tags are not allowed")
+        raise _ListProblem("expected 'key: value' with a lower-case key and a space after "
+                           "the colon")
+    raw = (match.group(2) or "").strip(" ")
+    return match.group(1), (raw or None)
+
+
+def _allowlist_scalar(raw):
+    """(text, quoted) of one value: plain, or in '...'/"..." without escapes."""
+    if raw[:1] in ("'", '"'):
+        quote = raw[0]
+        close = raw.find(quote, 1)
+        if close < 0:
+            raise _ListProblem("unterminated quote")
+        if close != len(raw) - 1:
+            raise _ListProblem("text after a closing quote (no escapes, no doubled quotes)")
+        inner = raw[1:close]
+        if quote == '"' and "\\" in inner:
+            raise _ListProblem("escape sequences are not allowed")
+        return inner, True
+    if raw[0] in _PLAIN_FORBIDDEN_START:
+        raise _ListProblem("tags, anchors, aliases, block scalars and flow collections "
+                           "are not allowed")
+    if raw[:2] in ("- ", "? ", ": ") or raw in ("-", "?", ":"):
+        raise _ListProblem("a value must not start with an indicator")
+    if " #" in raw:
+        raise _ListProblem("inline comments are not allowed (put a comment on its own line)")
+    if ": " in raw or raw.endswith(":"):
+        raise _ListProblem("a colon followed by a space needs quotes")
+    return raw, False
+
+
+def _allowlist_host(raw):
+    """The host of an entry, lower case; _ListProblem when it is no host name or address."""
+    if raw is None:
+        raise _ListProblem("'host' must not be empty")
+    text, quoted = _allowlist_scalar(raw)
+    if not quoted and text.lower() in _YAML_NON_STRINGS:
+        raise _ListProblem("'host' must be a host name or an IP address")
+    host = text.lower()
     try:
-        import yaml
-    except ImportError as exc:
-        raise AllowlistUnreadable(
-            "a file allowlist is configured but PyYAML is not installed. Install "
-            "it, or drop the file and use " + EGRESS_ALLOW_ENV + " instead. Not "
-            "installing it does NOT lift the restriction.") from exc
-    return yaml
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if (not host or len(host) > 253 or labels[-1].isdigit()
+            or not all(_ALLOWLIST_LABEL_RE.match(label) for label in labels)):
+        raise _ListProblem("'host' must be a host name or an IP address (no scheme, port, "
+                           "path or whitespace)")
+    return host
 
 
-def load_allowlist(path):
-    """Read the allowlist file and return {host: {allowed schemes}}.
+def _allowlist_schemes(raw):
+    """The schemes of an entry from a one-line list literal like [http, https]."""
+    problem = "'schemes' must be a non-empty one-line list of http/https, like [https]"
+    if raw is None or not (raw.startswith("[") and raw.endswith("]")):
+        raise _ListProblem(problem)
+    inner = raw[1:-1]
+    if any(c in inner for c in "[]{}"):
+        raise _ListProblem("nested collections are not allowed")
+    items = [item.strip(" ") for item in inner.split(",")]
+    if not any(items) or not all(items):
+        raise _ListProblem(problem)
+    schemes = []
+    for item in items:
+        value, _quoted = _allowlist_scalar(item)
+        if value not in _ALLOWED_SCHEMES:
+            raise _ListProblem(problem)
+        schemes.append(value)
+    return schemes
 
-    Format (the one already in the wild):
+
+def parse_allowlist(text, shown):
+    """Validate an allowlist text and return {host: frozenset(schemes)}.
+
+    Format (plan B.4) -- the root holds exactly `version` (the integer 1) and `hosts`
+    (a non-empty list); each entry holds `host` (a non-empty string without whitespace,
+    compared in lower case), optionally `schemes` (a non-empty list of http/https,
+    default [https]) and optionally `why`:
 
         version: 1
         hosts:
           - host: 127.0.0.1
             schemes: [http, https]
             why: LM Studio, loopback only
-    """
-    yaml = _yaml_module()
-    try:
-        with open(path, encoding="utf-8") as fh:
-            raw = fh.read()
-    except OSError as exc:
-        raise AllowlistUnreadable(f"{path} cannot be read: {exc}") from exc
-    try:
-        doc = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
-        raise AllowlistUnreadable(f"{path} is not valid YAML: {exc}") from exc
-    if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), list):
-        raise AllowlistUnreadable(f"{path}: expected a mapping with a 'hosts' list")
 
+    The parser is our own and stdlib-only (T37, U05b): the plugin starts the adapter
+    with `python -I`, where a PyYAML from the user's site-packages is invisible. It
+    reads exactly this form -- entries at two spaces, their keys at four, `schemes` as
+    a one-line list literal, values plain or in '...'/"..." without escapes, blank
+    lines and whole-line comments -- and refuses everything else YAML would allow:
+    tabs, anchors, aliases, tags, merge keys, flow mappings, document markers,
+    directives, block scalars, inline comments, unknown or duplicate keys.
+
+    Every deviation is AllowlistUnreadable naming `shown`, the line and, where it
+    applies, the entry number -- never the content."""
+    if text.startswith("﻿"):
+        text = text[1:]
+
+    def refuse(number, problem, entry=None):
+        where = f"line {number}: " + (f"entry {entry}: " if entry else "")
+        return AllowlistUnreadable(f"{shown}: {where}{problem}")
+
+    root = set()
+    in_hosts = False
+    entries = []  # [{"line": n, "host": (host, line) | None, "schemes": [...] | None}]
+    for number, line in enumerate(text.split("\n"), 1):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if "\t" in line:
+            raise refuse(number, "tab character (indent with spaces)")
+        if any(_is_list_control(c) for c in line):
+            raise refuse(number, "control character")
+        body = line.rstrip(" ")
+        stripped = body.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(body) - len(stripped)
+        try:
+            if indent == 0:
+                if stripped[:3] in ("---", "..."):
+                    raise _ListProblem("document markers (--- or ...) are not allowed")
+                if stripped.startswith("%"):
+                    raise _ListProblem("directives are not allowed")
+                if stripped == "-" or stripped.startswith("- "):
+                    raise _ListProblem("the root must be a mapping with 'version' and 'hosts'")
+                key, raw = _allowlist_key(stripped)
+                if key not in _ALLOWLIST_ROOT_KEYS:
+                    raise _ListProblem("unknown root key")
+                if key in root:
+                    raise _ListProblem("duplicate key")
+                root.add(key)
+                in_hosts = False
+                if key == "version":
+                    if raw != "1":
+                        raise _ListProblem("'version' must be the integer 1")
+                elif raw is not None:
+                    raise _ListProblem("'hosts' must be followed by its entries on the "
+                                       "next lines (no value, no flow list)")
+                else:
+                    in_hosts = True
+                continue
+            if indent == 2 and in_hosts:
+                if stripped == "-":
+                    raise _ListProblem("empty entry")
+                if not stripped.startswith("- "):
+                    raise _ListProblem("expected an entry starting with '- '")
+                fragment = stripped[2:]
+                if fragment.startswith(" "):
+                    raise _ListProblem("wrong indentation (entries at 2 spaces, their keys "
+                                       "at 4)")
+                entries.append({"line": number, "host": None, "schemes": None, "seen": set()})
+            elif indent == 4 and in_hosts and entries:
+                fragment = stripped
+            else:
+                raise _ListProblem("wrong indentation (entries at 2 spaces under 'hosts:', "
+                                   "their keys at 4)")
+        except _ListProblem as exc:
+            raise refuse(number, exc) from None
+        entry = entries[-1]
+        try:
+            key, raw = _allowlist_key(fragment)
+            if key not in _ALLOWLIST_ENTRY_KEYS:
+                raise _ListProblem("unknown key")
+            if key in entry["seen"]:
+                raise _ListProblem("duplicate key")
+            entry["seen"].add(key)
+            if key == "host":
+                entry["host"] = (_allowlist_host(raw), number)
+            elif key == "schemes":
+                entry["schemes"] = _allowlist_schemes(raw)
+            elif raw is not None:
+                _allowlist_scalar(raw)  # `why` is free text, but still plain or quoted
+        except _ListProblem as exc:
+            raise refuse(number, exc, len(entries)) from None
+    if "version" not in root:
+        raise AllowlistUnreadable(f"{shown}: 'version' is missing (must be the integer 1)")
+    if "hosts" not in root or not entries:
+        raise AllowlistUnreadable(f"{shown}: 'hosts' must be a non-empty list")
     allowed = {}
-    for entry in doc["hosts"]:
-        if not isinstance(entry, dict) or not entry.get("host"):
-            raise AllowlistUnreadable(f"{path}: entry without 'host': {entry!r}")
-        schemes = entry.get("schemes") or ["https"]
-        if isinstance(schemes, str):
-            schemes = [schemes]
-        allowed[str(entry["host"]).lower()] = frozenset(s.lower() for s in schemes)
-    if not allowed:
-        raise AllowlistUnreadable(f"{path}: no hosts listed")
+    for number, entry in enumerate(entries, 1):
+        if entry["host"] is None:
+            raise refuse(entry["line"], "'host' is missing", number)
+        host, host_line = entry["host"]
+        if host in allowed:
+            raise refuse(host_line, "this host is listed twice", number)
+        allowed[host] = frozenset(entry["schemes"] or ["https"])
     return allowed
+
+
+def _read_allowlist(base, relative):
+    """(shown path, text) of `base/relative` through the bounded reader, or None if absent.
+
+    Anything but absence -- a link, a reparse point, a FIFO, a directory, oversize, not
+    UTF-8 -- is AllowlistUnreadable: "cannot tell" never becomes "no file"."""
+    shown = os.path.join(os.path.realpath(str(base)), *relative.split("/"))
+    try:
+        text = _read_policy_file(base, relative)
+    except InputRefused as exc:
+        raise AllowlistUnreadable(f"{_ascii(exc, 400)}") from None
+    except OSError as exc:
+        raise AllowlistUnreadable(f"{shown} cannot be read: "
+                                  f"{exc.strerror or type(exc).__name__}") from None
+    return None if text is None else (shown, text)
+
+
+def load_allowlist(path):
+    """{host: schemes} of the allowlist file at `path`; AllowlistUnreadable when absent."""
+    absolute = os.path.abspath(str(path))
+    found = _read_allowlist(os.path.dirname(absolute), os.path.basename(absolute))
+    if found is None:
+        raise AllowlistUnreadable(f"{absolute} does not exist. Refusing to send anything "
+                                  "rather than treating a missing allowlist as permission.")
+    return parse_allowlist(found[1], found[0])
+
+
+def _user_allowlist():
+    """(shown, {host: schemes}) of ~/.claudex/allowed_egress.yaml, or None when absent.
+
+    The only source that releases a remote host (plan B.2)."""
+    found = _read_allowlist(Path.home(), USER_ALLOWLIST_RELATIVE)
+    if found is None:
+        return None
+    return USER_ALLOWLIST_SHOWN, parse_allowlist(found[1], found[0])
+
+
+def _plain_file_named_config(directory):
+    """True when `directory/config` is an ordinary file: nothing can lie beneath it.
+
+    Only that case counts as "no narrowing file here". A link, a junction or any other
+    reparse point named `config` still goes to the bounded reader and is refused there,
+    and an lstat that fails for another reason than absence is not read as absence."""
+    try:
+        st = os.lstat(os.path.join(directory, "config"))
+    except FileNotFoundError:
+        return False  # the reader reports the absence itself
+    except OSError:
+        return False  # let the reader fail closed
+    return stat.S_ISREG(st.st_mode) and not _is_reparse(st)
+
+
+def _narrowing_sources(review_root=None):
+    """[(label, {host: schemes})] of every source that narrows the release (plan B.3).
+
+    - CLAUDEX_EGRESS_ALLOW: a host list, both schemes; set but naming no host -- empty,
+      blanks only or just commas -- narrows to nothing (fail closed),
+    - CLAUDEX_EGRESS_ALLOWLIST: a file; absent is AllowlistUnreadable,
+    - every config/allowed_egress.yaml in `review_root` (default: the working directory)
+      and each directory above it up to the filesystem root, with no stop at `.git`: a
+      mirror without `.git` and a subdirectory keep the narrowing (T27, F5).
+
+    Each source fails closed: named or present and unreadable is AllowlistUnreadable."""
+    sources = []
+    raw = os.environ.get(EGRESS_ALLOW_ENV)
+    if raw is not None:  # set at all: even "" or "   " is a list without a host
+        names ={h.strip().lower() for h in raw.split(",") if h.strip()}
+        sources.append((EGRESS_ALLOW_ENV, {h: frozenset(_ALLOWED_SCHEMES) for h in names}))
+    named = os.environ.get(EGRESS_FILE_ENV, "").strip()
+    if named:
+        sources.append((f"{EGRESS_FILE_ENV} ({os.path.abspath(named)})", load_allowlist(named)))
+    here = os.path.abspath(str(review_root) if review_root is not None else os.getcwd())
+    while True:
+        found = None if _plain_file_named_config(here) else _read_allowlist(
+            here, DEFAULT_ALLOWLIST_RELATIVE)
+        if found is not None:
+            sources.append((found[0], parse_allowlist(found[1], found[0])))
+        parent = os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+    return sources
 
 
 def _resolves_to_loopback(host):
@@ -993,29 +1394,30 @@ def _is_loopback_host(host):
     return host in LOOPBACK_HOSTS and _resolves_to_loopback(host)
 
 
-def check_egress(url):
+def check_egress(url, review_root=None):
     """Refuse a destination before anything is sent to it.
-
-    Three rules now, and the middle one is new:
 
     1. **Plain http only to VERIFIED loopback.** The check this replaced fired
        only when an API key was set — so a keyless endpoint received the plan and
        the whole review log in the clear, to any host. The protected content is
        the plan, not the key. (Sister-repo audit, 2026-08-28.) And "loopback" is
-       now decided by the resolver, not by the hostname's spelling.
-    2. **A remote host needs an allowlist. Absence is refusal, not permission.**
-       This is the fix from 2026-08-30 (HIGH). With no allowlist file and
-       CLAUDEX_EGRESS_ALLOW unset, ANY https host used to be accepted, and the
-       error text even suggested unsetting the variable "to drop the host
-       restriction". A repo-supplied `.env` could therefore name an arbitrary
-       provider and the plan, the review log and whatever files the caller passed
-       went there. An allowlist that defaults to open is a comment.
-    3. **Exact host match** — no wildcards and no suffix matching:
+       decided by the resolver, not by the hostname's spelling. Verified loopback
+       needs no list: the profiles come from the user's own file.
+    2. **A remote host needs the user's release. Absence is refusal.** Only
+       ~/.claudex/allowed_egress.yaml releases a host (plan 2026-12-02, B.2). It used
+       to be CLAUDEX_EGRESS_ALLOW or the repo's config/allowed_egress.yaml -- so the
+       environment of the call or the repo under review chose where the plan went.
+    3. **Everything else only narrows** (B.3): CLAUDEX_EGRESS_ALLOW,
+       CLAUDEX_EGRESS_ALLOWLIST and every config/allowed_egress.yaml from
+       `review_root` (default: the working directory) up to the filesystem root. The
+       host must be in each of them; the schemes are the intersection. A refusal
+       names the source that removed the host.
+    4. **Exact host match** — no wildcards and no suffix matching:
        `api.openai.com.attacker.test` ends in an allowed name and would otherwise
        slip through.
 
-    Raises EgressDenied. Never logs and continues — an allowlist you can ignore
-    is not one.
+    Raises EgressDenied, or AllowlistUnreadable when a list that exists or is named
+    cannot be read. Never logs and continues — an allowlist you can ignore is not one.
     """
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -1036,41 +1438,40 @@ def check_egress(url):
         # policy is a trap. (CodeRabbit, 2026-08-30.)
         return
 
-    path, explicit = _allowlist_source()
-    if path:
-        if explicit and not os.path.exists(path):
-            raise AllowlistUnreadable(
-                f"{EGRESS_FILE_ENV} points at '{path}', which does not exist. "
-                "Refusing to send anything rather than treating a missing "
-                "allowlist as permission.")
-        allowed = load_allowlist(path)
-        schemes = allowed.get(host)
-        if schemes is None:
+    release = _user_allowlist()
+    if release is None:
+        raise EgressDenied(
+            f"no release list {USER_ALLOWLIST_SHOWN} exists, so '{host}' is refused. This "
+            f"fails CLOSED on purpose: the plan, the review log and any file you passed "
+            f"would go to that host.\n"
+            f"  Release it deliberately, with a reason, in {USER_ALLOWLIST_SHOWN}:\n"
+            f"    version: 1\n"
+            f"    hosts:\n"
+            f"      - host: {_ascii(host, 80)}\n"
+            f"        schemes: [https]\n"
+            f"        why: <reason>\n"
+            f"  {EGRESS_ALLOW_ENV}, {EGRESS_FILE_ENV} and repo files config/allowed_egress.yaml "
+            f"only narrow that release. Loopback endpoints need no list.")
+    shown, allowed = release
+    schemes = allowed.get(host)
+    if schemes is None:
+        raise EgressDenied(
+            f"host '{host}' is not released in {shown}. Add it deliberately, with a "
+            "reason -- that is the question the review will ask anyway.")
+    for label, narrowing in _narrowing_sources(review_root):
+        if host not in narrowing:
             raise EgressDenied(
-                f"host '{host}' is not in the egress allowlist {path}. Add it "
-                "deliberately, with a reason — that is the question the review "
-                "will ask anyway.")
+                f"host '{host}' is released in {shown} but narrowed by {label}, which "
+                "does not list it.")
+        schemes = schemes & narrowing[host]
         if scheme not in schemes:
             raise EgressDenied(
-                f"scheme '{scheme}' is not allowed for host '{host}' in {path} "
-                f"(allowed: {', '.join(sorted(schemes))}).")
-    else:
-        raw_allow = os.environ.get(EGRESS_ALLOW_ENV, "").strip()
-        names = {h.strip().lower() for h in raw_allow.split(",") if h.strip()}
-        if names:
-            if host not in names:
-                raise EgressDenied(
-                    f"host '{host}' is not in {EGRESS_ALLOW_ENV} "
-                    f"({', '.join(sorted(names))}). Add it deliberately.")
-        elif not local:
-            raise EgressDenied(
-                f"no egress allowlist is configured, so '{host}' is refused. This "
-                f"fails CLOSED on purpose: the plan, the review log and any file "
-                f"you passed would go to that host.\n"
-                f"  Name it deliberately, either way:\n"
-                f"    {EGRESS_ALLOW_ENV}={host}\n"
-                f"  or a config/allowed_egress.yaml entry with a reason. Loopback "
-                f"endpoints need neither.")
+                f"scheme '{scheme}' for host '{host}' is narrowed by {label} "
+                f"(left: {', '.join(sorted(schemes)) or 'none'}).")
+    if scheme not in schemes:
+        raise EgressDenied(
+            f"scheme '{scheme}' is not released for host '{host}' in {shown} "
+            f"(released: {', '.join(sorted(schemes))}).")
 
     # The floor, checked last so a more specific message wins: cleartext never
     # leaves the machine, no matter what any allowlist says.
@@ -1128,17 +1529,377 @@ def _opener(url):
 
 
 def http_get_json(url, headers, timeout=15):
-    check_egress(url)  # every request, not just the one the profile declared
+    # Every request, not just the one the profile declared; the narrowing chain starts at
+    # the checked review root (plan H.4).
+    check_egress(url, review_root=_REVIEW_ROOT)
     req = urllib.request.Request(url, headers=headers)
     with _opener(url).open(req, timeout=timeout) as resp:
         return json.load(resp)
+
+
+# --- Trusted program search (plan B.7, F17/F72) ---------------------------------------
+# The next three functions are a VERBATIM COPY of redact_payload._real,
+# redact_payload.fully_qualified and redact_payload.trusted_which; only the name of the
+# last one differs (`_trusted_which`). Copied, not imported: the adapter runs with `-I`
+# and imports no neighbour module, and the copies in the wrapper, the adapter and
+# redact_payload must stay one rule -- tests/test_fallback_scan.py compares them byte for
+# byte with the source. Change the source first, then copy it here again.
+
+
+def _real(path) -> str:
+    """Where `path` leads. Part of the copy set of trusted_which (plan B.7): uses only `os`."""
+    return os.path.realpath(os.path.abspath(str(path)))
+
+
+def fully_qualified(path: str, _nt: bool | None = None) -> bool:
+    """A path that names one place regardless of the current directory AND drive.
+
+    Windows: a drive or UNC share followed by a separator (`C:\\x`, `\\\\srv\\share\\x`,
+    also the device forms `\\\\?\\C:\\x` and `\\\\?\\UNC\\srv\\share\\x`, whose first two
+    components are non-empty). `ntpath.isabs()` is not enough: up to Python 3.12 it
+    accepts the drive-less `\\x`, which then resolves against whatever drive is current
+    (inspection round 2, R2-16). `C:x` is drive-relative and refused too. POSIX: a
+    leading `/`. `_nt` lets tests apply the Windows rule on any host; the default
+    follows os.name. Uses nothing but `os`, so the wrapper and the adapter can copy it
+    verbatim (plan B.7)."""
+    if not ((os.name == "nt") if _nt is None else _nt):
+        return path.startswith("/")
+    p = path.replace("/", "\\")
+    if len(p) >= 2 and p[1] == ":" and p[0].isascii() and p[0].isalpha():
+        return p[2:3] == "\\"
+    if p.startswith("\\\\"):
+        parts = p[2:].split("\\", 2)  # server, share, rest
+        return len(parts) == 3 and bool(parts[0]) and bool(parts[1])
+    return False
+
+
+def _trusted_which(name: str, *, repo_root, _windows: bool | None = None,
+                  _path: str | None = None, _cwd: str | None = None) -> str | None:
+    """Find a scanner binary without letting the reviewed repo or the working directory
+    choose it (plan T29a, D.12; plan B.7/H.2, finding F72).
+
+    `shutil.which` searches the current directory on Windows with Python 3.10/3.11 and
+    follows the Windows search rule from 3.12 on; a `gitleaks.bat` planted in a repo
+    would run on the host. So: only PATH entries that are fully qualified (on Windows
+    with a drive or UNC share, see fully_qualified) and not `.`.
+
+    "Inside the repo or the working directory" is decided by DIRECTORY IDENTITY
+    `(st_dev, st_ino)`, not by path text: path text has aliases a string comparison
+    cannot see (other case on a case-insensitive volume, `\\\\?\\C:\\x`, a loopback UNC
+    share, links). An entry is dropped when any directory on its ancestor chain -- as
+    written and as resolved -- has the identity of `repo_root` or the working directory;
+    a hit is dropped likewise for the ancestor chain of its realpath. An ancestor whose
+    identity cannot be read reliably (stat error, `st_ino == 0`) drops the entry: fail
+    closed. A working directory or repo root that cannot be measured refuses the whole
+    search (returns None); one that does not exist contains nothing.
+
+    Windows: only a native `<name>.exe` with a PE header (`MZ`); `.bat`, `.cmd`, `.ps1`
+    and every other PATHEXT hit are refused, because Windows starts batch files through
+    the shell. POSIX: a regular executable file. `repo_root` is required and never
+    derived from the working directory. Returns the realpath or None.
+
+    Self-contained on purpose: it uses only `os`, `stat` and the helpers _real and
+    fully_qualified (both use only `os`), so codex_ro.py and fallback_review.py -- the
+    adapter runs with `-I` and cannot import this module -- copy these three functions
+    verbatim (plan B.7)."""
+    if repo_root is None:
+        raise TypeError("trusted_which() needs repo_root: the reviewed repository")
+
+    def identity(path):
+        """(st_dev, st_ino) of what `path` leads to; None if not measurable."""
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return (st.st_dev, st.st_ino) if st.st_ino else None
+
+    def chain_hits(path, forbidden) -> bool:
+        """True if `path` or an ancestor has a forbidden identity or cannot be measured."""
+        current = path
+        for _ in range(4096):
+            ident = identity(current)
+            if ident is None or ident in forbidden:
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+        return True
+
+    windows = (os.name == "nt") if _windows is None else _windows
+    forbidden = set()
+    for root in (_cwd if _cwd is not None else os.getcwd(), str(repo_root)):
+        try:
+            st = os.stat(root)
+        except FileNotFoundError:
+            continue  # a directory that does not exist contains nothing
+        except (OSError, ValueError):
+            return None
+        if not st.st_ino:
+            return None  # no reliable identity: nothing can be shown to lie outside
+        forbidden.add((st.st_dev, st.st_ino))
+    entries = (os.environ.get("PATH", "") if _path is None else _path).split(os.pathsep)
+    candidate_name = name if (not windows or name.lower().endswith(".exe")) else name + ".exe"
+    for entry in entries:
+        entry = entry.strip().strip('"')
+        if not entry or entry == "." or not fully_qualified(entry):
+            continue
+        # Both the entry as written and where it leads: os.stat follows every link on
+        # the written chain, the realpath chain covers a link whose parent is elsewhere.
+        written = os.path.abspath(entry)
+        directory = _real(written)
+        if chain_hits(written, forbidden) or chain_hits(directory, forbidden):
+            continue
+        candidate = os.path.join(directory, candidate_name)
+        try:
+            st = os.stat(candidate)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        resolved = _real(candidate)
+        if chain_hits(os.path.dirname(resolved), forbidden):
+            continue
+        if windows:
+            if not resolved.lower().endswith(".exe"):
+                continue  # a link named gitleaks.exe that leads to a .bat is a .bat
+            try:
+                with open(resolved, "rb") as fh:
+                    if fh.read(2) != b"MZ":
+                        continue
+            except OSError:
+                continue
+        elif not os.access(resolved, os.X_OK):
+            continue
+        return resolved
+    return None
+
+
+def _search_root():
+    """The repo whose files must not choose a program: the checked review root (H.4),
+    else the working directory. None when neither can be determined."""
+    if _REVIEW_ROOT is not None:
+        return _REVIEW_ROOT
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def _enclosing_checkout(root):
+    """The checkout that holds `root`: the OUTERMOST of `root` and its ancestors with a
+    `.git` entry (directory or file), else `root` itself (inspection R1 finding 5, R2
+    finding 24).
+
+    A review started in a subdirectory of a checkout makes that subdirectory the review
+    root and the working directory; the rest of the checkout is still repository
+    content and must not choose a program either. The outermost marker, not the nearest:
+    a `.git` entry inside the reviewed tree (a nested repo, a submodule, or one the repo
+    planted itself) would otherwise shrink the exclusion back to that inner directory
+    and free the surrounding checkout. The outermost checkout contains every inner one,
+    so taking it can only widen the exclusion."""
+    start = os.path.abspath(str(root))
+    outermost = start
+    here = start
+    while True:
+        if os.path.lexists(os.path.join(here, ".git")):
+            outermost = here
+        parent = os.path.dirname(here)
+        if parent == here:
+            return outermost
+        here = parent
+
+
+def _program_search_root():
+    """The repo_root for _trusted_which: the checkout around the review root (or the
+    review root itself without one). It contains the review root, and _trusted_which
+    always excludes the working directory as well, so neither the review root, the
+    working directory nor the rest of the checkout can place `lms` or `gitleaks`. The
+    copy of trusted_which stays verbatim; the wider exclusion is decided here."""
+    root = _search_root()
+    return None if root is None else _enclosing_checkout(root)
+
+
+def _trusted_lms():
+    """Absolute path of the `lms` CLI, or None (plan B.7, F17).
+
+    `shutil.which("lms")` plus `subprocess.run(["lms", ...])` let a `lms.bat`/`lms.cmd`/
+    `lms.exe` in the working directory (Windows) or an executable `lms` behind `.` in PATH
+    (POSIX) run on the host as soon as a profile set AUTOLOAD. Only a fully qualified PATH
+    entry outside the working directory, the review root and the checkout around it
+    (_program_search_root) counts, on Windows only a native lms.exe -- the rule of
+    _trusted_which."""
+    root = _program_search_root()
+    if root is None:
+        return None
+    return _trusted_which("lms", repo_root=root)
+
+
+def _child_env():
+    """Environment of a program this adapter starts: Windows must not search the current
+    directory for anything the child itself starts."""
+    env = dict(os.environ)
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    return env
+
+
+def _scanner_env():
+    """The environment of the gitleaks call: no GITLEAKS_CONFIG / GITLEAKS_CONFIG_TOML (they
+    would replace the plugin config), and Windows' NoDefaultCurrentDirectoryInExePath.
+    Same rule as redact_payload.scanner_env."""
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")}
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    return env
+
+
+def _gitleaks_verdict(directory, *, repo_root, timeout=SCAN_TIMEOUT):
+    """(state, detail) for the files in `directory`: ("clean", []), ("findings",
+    [(rule, file, line)]) or ("no-evidence", reason). A copy of the reading in
+    `attack_classes.scan_verdict`: only exit 0 with a valid empty list is clean, only exit
+    SCAN_EXIT with a valid non-empty list is a find, everything else is no evidence.
+    `--redact` keeps the values out of the report; exit code and report come from the
+    same child process. File mode on our own copies only -- never `gitleaks git`, which
+    runs repository textconv drivers."""
+    exe = _trusted_which("gitleaks", repo_root=repo_root)
+    if not exe:
+        return "no-evidence", "gitleaks not found on a trusted PATH entry"
+    if not (GITLEAKS_CONFIG.is_file() and GITLEAKS_IGNORE.is_file()):
+        return "no-evidence", ("the plugin rules config/gitleaks.toml and "
+                               "config/gitleaksignore.empty are not next to this adapter")
+    argv = [exe, "dir", str(directory), "-c", str(GITLEAKS_CONFIG), "-i", str(GITLEAKS_IGNORE),
+            "--ignore-gitleaks-allow", "--no-banner", "--redact", "-f", "json", "-r", "-",
+            "--exit-code", str(SCAN_EXIT)]
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=timeout, env=_scanner_env(),
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "no-evidence", f"gitleaks did not finish within {timeout}s"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "no-evidence", f"gitleaks did not start: {_ascii(exc, 200)}"
+    try:
+        data = json.loads(done.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError, AttributeError):
+        return "no-evidence", f"gitleaks exit {done.returncode} with an unreadable report"
+    if not isinstance(data, list):
+        return "no-evidence", "gitleaks report is not a list"
+    rows = []
+    for f in data:
+        if (not isinstance(f, dict) or not isinstance(f.get("RuleID"), str) or not f["RuleID"]
+                or not isinstance(f.get("File"), str) or not f["File"]
+                or not isinstance(f.get("StartLine"), int) or isinstance(f["StartLine"], bool)
+                or f["StartLine"] < 1):
+            return "no-evidence", "gitleaks report entry without rule, file or line"
+        rows.append((f["RuleID"], f["File"], f["StartLine"]))
+    if done.returncode == 0 and not rows:
+        return "clean", []
+    if done.returncode == SCAN_EXIT and rows:
+        return "findings", rows
+    return "no-evidence", f"gitleaks exit {done.returncode} contradicts a report of {len(rows)} finding(s)"
+
+
+def compose_sections(sections):
+    """(text, sources) of a message built from [(text, input label or None)].
+
+    `text` is the plain concatenation -- exactly what goes into the request. `sources`
+    is [(first line, last line, label)] for every labelled section, 1-based lines of the
+    composed text, so a scan finding can be traced back to the input it came from and to
+    that input's own line (inspection R1 finding 11). Unlabelled sections are the
+    adapter's own framing."""
+    sources, before = [], 0
+    for text, label in sections:
+        lines = text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+        if label is not None and lines:
+            sources.append((before + 1, before + lines, label))
+        before += text.count("\n")
+    return "".join(text for text, _ in sections), sources
+
+
+def _trace_line(label, line, sources):
+    """(input label, line in that input) for a line of a composed message."""
+    for first, last, source in sources or ():
+        if first <= line <= last:
+            return source, line - first + 1
+    return (f"{label} (adapter framing)" if sources else label), line
+
+
+def scan_request(parts):
+    """Secret scan over exactly the texts a request carries (plan B.11, F59/F65/F66).
+
+    `parts` is [(label, text)] or [(label, text, sources)] with `sources` from
+    compose_sections(). Each text is written, as the UTF-8 that goes into the request,
+    to its own file in a fresh private temp folder (mkdtemp) that is removed afterwards,
+    and gitleaks scans that folder -- the composed message as one file, as it is sent.
+    Returns (state, detail) with the states of _gitleaks_verdict; a finding is (rule,
+    label, line) with the label and line of the INPUT it came from (--plan, --log, ...)
+    when `sources` says so -- never the value. Fails closed: any problem on the way is
+    ("no-evidence", reason)."""
+    root = _program_search_root()  # gitleaks: not from the review root or its checkout
+    if root is None:
+        return "no-evidence", "the working directory cannot be determined"
+    try:
+        directory = tempfile.mkdtemp(prefix="claudex-scan-")
+    except OSError as exc:
+        return "no-evidence", f"cannot create a scan folder: {_ascii(exc, 200)}"
+    try:
+        labels = {}
+        for number, part in enumerate(parts, 1):
+            label, text = part[0], part[1]
+            name = f"part-{number}.txt"
+            with open(os.path.join(directory, name), "xb") as fh:
+                fh.write(text.encode("utf-8", "replace"))
+            labels[name] = (label, part[2] if len(part) > 2 else None)
+        state, detail = _gitleaks_verdict(directory, repo_root=root)
+        if state != "findings":
+            return state, detail
+        rows = []
+        for rule, file, line in detail:
+            known = labels.get(os.path.basename(file))
+            if known is None:
+                return "no-evidence", "gitleaks reported a file that was not scanned"
+            source, at = _trace_line(known[0], line, known[1])
+            rows.append((rule, source, at))
+        return "findings", rows
+    except OSError as exc:
+        return "no-evidence", f"cannot stage the request for the scan: {_ascii(exc, 200)}"
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def scan_refusal(p, scan):
+    """None when `p` may receive the request, else the reason it may not (plan B.11).
+
+    Every profile needs a clean scan -- loopback too, because a local service can forward
+    (F75). The one waiver is CLAUDEX_REVIEWER_<NAME>_LOCAL_ONLY=1 in the user's file AND a
+    verified loopback endpoint. `scan` is a callable returning scan_request()'s result, so
+    the scan runs once and only when a profile needs it. Messages name rule, input and
+    line, never a value."""
+    if p.get("local_only"):
+        if is_local(p):
+            return None
+        _note(f"{p['name']}: LOCAL_ONLY ignored -- the endpoint is not a verified loopback "
+              "address; the secret scan applies")
+    state, detail = scan()
+    if state == "clean":
+        return None
+    if state == "findings":
+        rows = "; ".join(_ascii(f"{rule} in {label} line {line}", 160)
+                         for rule, label, line in detail[:20])
+        more = f" (+{len(detail) - 20} more)" if len(detail) > 20 else ""
+        return (f"secret scan found {len(detail)} finding(s) in what the request would "
+                f"carry: {rows}{more}. Nothing was sent; remove the secret from the input")
+    return (f"secret scan gave no evidence ({_ascii(detail, 300)}). Nothing was sent: "
+            "gitleaks on a trusted PATH entry is required for the fallback, except for a "
+            "loopback profile confirmed with CLAUDEX_REVIEWER_<NAME>_LOCAL_ONLY=1 in "
+            f"{PROFILE_FILE_SHOWN}")
 
 
 def ensure_model_loaded(p):
     """Have the local runtime load this profile's model, if the profile asked.
 
     Returns (ok, detail). A no-op — (True, "") — unless ALL of these hold: the
-    profile sets AUTOLOAD, the endpoint is local, and `lms` is on PATH. The
+    profile sets AUTOLOAD, the endpoint is local, and `lms` is on a trusted PATH
+    entry (_trusted_lms; it is started by that absolute path only). The
     adapter is generic and must not assume LM Studio is what is listening.
 
     Why it exists at all: preflight probes GET /models, and LM Studio lists the
@@ -1148,9 +1909,12 @@ def ensure_model_loaded(p):
     """
     if not p.get("autoload") or not is_local(p):
         return True, ""
-    if not shutil.which("lms"):
-        return False, ("AUTOLOAD is set but the `lms` CLI is not on PATH — cannot "
-                       "load the model. Load it in LM Studio, or unset AUTOLOAD.")
+    lms = _trusted_lms()
+    if not lms:
+        return False, ("AUTOLOAD is set but the `lms` CLI is not on PATH -- cannot "
+                       "load the model (only a fully qualified PATH entry outside the "
+                       "working directory and the review root counts; on Windows only "
+                       "lms.exe). Load it in LM Studio, or unset AUTOLOAD.")
 
     model, context = p["model"], p["context"]
     root = p["base_url"].rsplit("/v1", 1)[0]
@@ -1164,8 +1928,8 @@ def ensure_model_loaded(p):
             # Loaded, but too small a window for a plan plus the log so far.
             try:
                 subprocess.run(
-                    ["lms", "unload", model], capture_output=True, timeout=LMS_TIMEOUT
-                )
+                    [lms, "unload", model], capture_output=True, timeout=LMS_TIMEOUT,
+                    env=_child_env())
             except (subprocess.TimeoutExpired, OSError) as exc:
                 return False, f"`lms unload {model}` did not finish: {exc}"
             break
@@ -1181,9 +1945,9 @@ def ensure_model_loaded(p):
     # rather than tight; the point is that one exists.
     try:
         result = subprocess.run(
-            ["lms", "load", model, "--context-length", str(context), "--yes"],
+            [lms, "load", model, "--context-length", str(context), "--yes"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=LMS_LOAD_TIMEOUT)
+            timeout=LMS_LOAD_TIMEOUT, env=_child_env())
     except subprocess.TimeoutExpired:
         return False, (f"`lms load {model}` did not finish within {LMS_LOAD_TIMEOUT}s "
                        f"— treating the runtime as unavailable rather than waiting.")
@@ -1241,6 +2005,10 @@ def preflight(p):
             if remaining <= 0:
                 return False, f"no credits left (remaining {remaining:.2f} USD)"
             return True, f"credits remaining: {remaining:.2f} USD"
+        except (EgressDenied, AllowlistUnreadable) as exc:
+            # F23: the policy is read again for /credits; a release revoked since /models
+            # is a recorded refusal, not a traceback out of preflight.
+            return False, f"egress refused ({exc})"
         except (urllib.error.URLError, OSError, ValueError, KeyError):
             return True, "reachable; credit lookup failed (proceeding, 402/429 on use is terminal)"
 
@@ -1266,11 +2034,151 @@ MAX_INPUT_BYTES = 4 * 1024 * 1024
 SCRATCH_DIR_ENV = "CLAUDEX_SCRATCH_DIR"
 
 
+def _as_typed(path):
+    """Comparison key for --review-root: normcase() and at most ONE trailing separator
+    removed -- deliberately no abspath()/normpath(), which collapse `..`, `.` and
+    trailing dots into "reduces to the cwd" (same rule as codex_ro --expect-workdir)."""
+    key = os.path.normcase(path)
+    return key[:-1] if key.endswith(os.sep) and len(key) > 1 else key
+
+
+def review_root_problem(raw, cwd):
+    """None when `raw` (--review-root) names the working directory `cwd` itself,
+    alias-free; otherwise the reason, as one line (plan H.4).
+
+    The rule of codex_ro.py check_expected_workdir(), copied (the adapter runs with -I and
+    cannot import the wrapper): lexical refusals first, then a plain string comparison,
+    then the cwd's own alias-freedom, then samefile() as a belt. An ASSERTION, never a
+    selector: the value cannot move the policy chain, the read roots or the write roots
+    anywhere but the directory the process already runs in."""
+    if raw is None or not str(raw).strip():
+        return "--review-root is empty; name the review root (the working directory)."
+    raw = str(raw)
+    shown = _ascii(raw, 300)
+    if any(not ch.isprintable() for ch in raw):
+        return f"--review-root contains a non-printable character: {shown}"
+    if raw.replace("\\", "/").startswith("//"):
+        return f"--review-root is a UNC or device path, not a plain absolute directory: {shown}"
+    if not os.path.isabs(raw):
+        return f"--review-root must be the absolute path of the working directory: {shown}"
+    if _as_typed(raw) != _as_typed(cwd):
+        return ("--review-root does not match the working directory; start the adapter in "
+                f"the review root (env -C \"$TARGET\").\n  review root: {shown}\n"
+                f"  working directory: {_ascii(cwd, 300)}")
+    try:
+        real = os.path.realpath(cwd)
+    except (OSError, ValueError):
+        return "--review-root: the working directory cannot be resolved; refusing."
+    if os.path.normcase(real) != os.path.normcase(cwd):
+        return ("--review-root: the working directory is reached through a link, junction "
+                f"or other alias; start at its real path: {_ascii(real, 300)}")
+    try:
+        identical = os.path.samefile(cwd, raw)
+    except (OSError, ValueError):
+        identical = False
+    if not identical:
+        return f"--review-root could not be confirmed as the working directory: {shown}"
+    return None
+
+
+def _is_private_dir(path):
+    """True when no other local user can replace this directory or its parents.
+
+    A copy of codex_ro.py _is_private_dir (2.8.0, A.5); the adapter runs with -I and
+    cannot import the wrapper. The leaf is ours and closed to group and other; every
+    ancestor belongs to root or to us and is closed to group and other, or sticky
+    (the /tmp case). ⛔ On Windows this is no check at all (os.stat reports 0o777
+    for everything); there the scratch must lie in the review root or below the temp
+    dir, which is the whole remaining rule."""
+    if os.name == "nt":
+        return True
+    try:
+        me = os.geteuid()
+    except AttributeError:  # pragma: no cover - POSIX always has it
+        return True
+    for depth, candidate in enumerate((path, *path.parents)):
+        try:
+            st = os.stat(candidate)
+        except OSError:
+            return False
+        if depth == 0:
+            if st.st_uid != me or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False
+            continue
+        if st.st_uid not in (0, me):
+            return False
+        if not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            continue
+        if st.st_mode & stat.S_ISVTX:
+            continue
+        return False
+    return True
+
+
+def _inside(path, base, strictly=False):
+    """True when the (already resolved) `path` is `base` or below it; `strictly`: below."""
+    p = os.path.normcase(os.path.normpath(str(path)))
+    b = os.path.normcase(os.path.normpath(str(base)))
+    if p == b:
+        return not strictly
+    return p.startswith(b if b.endswith(os.sep) else b + os.sep)
+
+
+_SCRATCH_NOTED = set()
+
+
+def _scratch_dir(root):
+    """The accepted CLAUDEX_SCRATCH_DIR (resolved Path), or None (plan C.1).
+
+    Only from the process environment, and only when it is absolute, exists as a
+    directory and lies in the review root, or STRICTLY below tempfile.gettempdir() (not
+    the temp dir itself) and passes _is_private_dir on POSIX. Anything else gets one
+    NOTE with the reason and is not a root: the filesystem root, the home directory or a
+    folder outside repo and temp used to be accepted as a read root by name alone."""
+    named = os.environ.get(SCRATCH_DIR_ENV, "").strip()
+    if not named:
+        return None
+
+    def refuse(why):
+        if (named, why) not in _SCRATCH_NOTED:
+            _SCRATCH_NOTED.add((named, why))
+            _note(f"{SCRATCH_DIR_ENV}={named} is not accepted ({why}); the roots stay the "
+                  f"review root and <root>/.claudex-tmp/.")
+        return None
+
+    if not os.path.isabs(named):
+        return refuse("not an absolute path")
+    if not os.path.isdir(named):
+        return refuse("not an existing directory")
+    try:
+        real = Path(os.path.realpath(named))
+        temp = os.path.realpath(tempfile.gettempdir())
+    except (OSError, ValueError):
+        return refuse("cannot be resolved")
+    if _inside(real, root):
+        return real
+    if not _inside(real, temp, strictly=True):
+        return refuse("neither in the review root nor strictly below the temp dir")
+    if not _is_private_dir(real):
+        return refuse("another user can write to it or to a directory above it")
+    return real
+
+
+def _root_dir():
+    """The review root, resolved: the checked --review-root, else the working directory
+    (in-process callers). Never _repo_root() upwards: a mirror without `.git` must not
+    pick a parent git tree as its root (plan H.4)."""
+    return Path(os.path.realpath(_REVIEW_ROOT if _REVIEW_ROOT is not None else os.getcwd()))
+
+
 def _confined_roots():
     """Where a file that will be sent to a remote model may come from.
 
-    The repo, because that is the work. `<repo>/.claudex-tmp/` and an explicitly
-    named CLAUDEX_SCRATCH_DIR, because that is where the skills stage prompts.
+    The review root (plan H.4), because that is the work. `<root>/.claudex-tmp/` and
+    CLAUDEX_SCRATCH_DIR, because that is where the skills stage prompts -- the latter
+    only when _scratch_dir() accepts it: absolute, existing, and in the review root or
+    strictly below the temp dir (POSIX: private). A hard-linked input is refused later,
+    in _open_confined() (plan C.2).
 
     ⛔ NOT the whole OS temp dir, which is what this used to allow. On Linux and
     macOS that is `/tmp`: world-writable, and a path any local user can plant a
@@ -1278,12 +2186,175 @@ def _confined_roots():
     scratchpad; otherwise <repo>/.claudex-tmp/" -- this is that rule enforced
     instead of merely written down. (CodeRabbit, 2026-08-30.)
     """
-    repo = Path(_repo_root() or os.getcwd()).resolve()
-    roots = [repo, (repo / ".claudex-tmp")]
-    named = os.environ.get(SCRATCH_DIR_ENV, "").strip()
-    if named:
-        roots.append(Path(named).expanduser().resolve())
+    root = _root_dir()
+    roots = [root, root / ".claudex-tmp"]
+    scratch = _scratch_dir(root)
+    if scratch is not None:
+        roots.append(scratch)
     return roots
+
+
+# Plan H.1: names no write target may carry, anywhere (policy files of B.2/B.3).
+POLICY_FILE_NAMES = ("allowed_egress.yaml", "fallback.env")
+# The ledger (--append-log, F56): `*log.md`, never an instruction file or below one of
+# the directories that carry instructions. Hygiene, not a complete list (F63).
+_LEDGER_RE = re.compile(r"(?i).*log\.md\Z")
+_LEDGER_FORBIDDEN_NAMES = ("agents.md", "claude.md", "changelog.md", "skill.md")
+_LEDGER_FORBIDDEN_DIRS = ("skills", "agents", "hooks", ".claude", ".codex")
+
+
+def _usable_claudex_tmp(root):
+    """`<root>/.claudex-tmp` when it is a real directory (no link, no reparse point)."""
+    tmp = root / ".claudex-tmp"
+    try:
+        st = os.lstat(tmp)
+    except OSError:
+        return None
+    if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+        return None
+    return tmp
+
+
+def write_target_problem(label, path, ledger=False):
+    """Reason to refuse `path` as a write target, else None -- see checked_write_target()."""
+    return checked_write_target(label, path, ledger=ledger)[0]
+
+
+def _has_parent_segment(path):
+    """True when `path` has a `..` component (either separator). abspath() collapses it
+    lexically while the OS resolves it after any link before it, so the checked and the
+    written location could differ (inspection R1 finding 4)."""
+    return ".." in re.split(r"[\\/]+", str(path))
+
+
+def checked_write_target(label, path, ledger=False):
+    """(problem, None) to refuse `path` as a write target, else (None, checked path).
+
+    The checked path is `<confirmed root>/<components>`: the allowed root (resolved) and
+    the components below it that were just inspected. Callers lock, unlink and write
+    ONLY that path, never the name they were given (inspection R1 finding 4).
+
+    Decided before any lock, unlink or write:
+    - a `..` segment anywhere in the name (it would be resolved after a link, not
+      lexically as the check sees it);
+    - a policy file name (POLICY_FILE_NAMES), anywhere, any case;
+    - not in the scratch -- a usable `<root>/.claudex-tmp/` or the accepted
+      CLAUDEX_SCRATCH_DIR; a ledger (`ledger=True`, --append-log) may also lie in the
+      review root;
+    - in the review root but outside `<root>/.claudex-tmp/` (a non-ledger), decided on
+      the real path, also when the scratch contains the root (F55);
+    - a link, junction or non-directory on the way below its root;
+    - a ledger whose name is not `*log.md`, is an instruction file or lies below
+      skills/, agents/, hooks/, .claude/ or .codex/ of the review root.
+    The leaf itself (link, hard link, FIFO) is _refuse_outputs()' business."""
+    shown = _ascii(path, 300)
+
+    def refuse(problem):
+        return problem, None
+
+    if _has_parent_segment(path):
+        return refuse(f"{label} {shown} contains a '..' segment; name the target without "
+                      "it (a link before '..' would move the write elsewhere).")
+    alias = _alias_spelling_problem(label, path)
+    if alias:  # before abspath(), which drops a trailing dot or space on Windows
+        return refuse(alias)
+    requested = Path(os.path.abspath(str(path)))
+    name = requested.name
+    if name.casefold() in POLICY_FILE_NAMES:
+        return refuse(f"{label} {shown} names a policy file ({name.casefold()}); refusing "
+                      "to write it.")
+    root = _root_dir()
+    tmp = _usable_claudex_tmp(root)
+    scratch = [r for r in (tmp, _scratch_dir(root)) if r is not None]
+    try:
+        real = Path(os.path.realpath(str(requested.parent))) / name
+    except (OSError, ValueError) as exc:
+        return refuse(f"{label} {shown} cannot be resolved ({exc}); refusing to touch it.")
+    in_root = _inside(real, root)
+    in_tmp = tmp is not None and _inside(real, tmp)
+    if in_root and not in_tmp and not ledger:
+        return refuse(f"{label} {shown} lies in the review root outside <root>/.claudex-tmp/; "
+                      "the review root is no write root. Write into <root>/.claudex-tmp/ or "
+                      "the session scratchpad (CLAUDEX_SCRATCH_DIR).")
+    allowed = scratch + ([root] if ledger else [])
+    base, parts = _confined_root_of(requested, allowed)
+    if base is None or not parts:
+        where = "the scratch or the review root" if ledger else "the scratch"
+        return refuse(f"{label} {shown} is outside {where} (<root>/.claudex-tmp/ or an "
+                      f"accepted {SCRATCH_DIR_ENV}); refusing to write there.")
+    current = Path(base)
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            return refuse(f"{label} {shown} cannot be inspected at {part!r} ({exc}); refusing.")
+        if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            return refuse(f"{label} {shown} has a link, reparse point or non-directory at "
+                          f"{part!r}; refusing to write through it.")
+    if ledger:
+        low = name.casefold()
+        if not _LEDGER_RE.match(name):
+            return refuse(f"{label} {shown} is no review ledger: the name must end in log.md "
+                          "(e.g. PLAN-REVIEW-LOG.md).")
+        if low in _LEDGER_FORBIDDEN_NAMES or low.startswith("readme"):
+            return refuse(f"{label} {shown} is an instruction file, not a review ledger; "
+                          "refusing.")
+        if in_root:
+            below = [p.casefold() for p in real.relative_to(root).parts[:-1]] if real != root else []
+            hit = next((p for p in below if p in _LEDGER_FORBIDDEN_DIRS), None)
+            if hit is not None:
+                return refuse(f"{label} {shown} lies below {hit}/ of the review root, which "
+                              "carries instructions; refusing to write a ledger there.")
+    return None, str(Path(base).joinpath(*parts))
+
+
+def _same_path(a, b):
+    """True when two names address the same file: by normcase(abspath), by real path,
+    or by identity when both exist."""
+    key = lambda p: os.path.normcase(os.path.abspath(str(p)))  # noqa: E731
+    if key(a) == key(b):
+        return True
+    try:
+        if os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b))):
+            return True
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _refuse_write_targets(args):
+    """Plan H.1 for the adapter: write roots and collisions, before anything is touched.
+    Only --log == --append-log is allowed (F54); every other input/output pair is
+    refused (F62).
+
+    On success args.out and args.append_log are replaced by their CHECKED paths
+    (checked_write_target): every lock, unlink and write after this uses only those
+    (inspection R1 finding 4)."""
+    checked = {}
+    for label, attr, ledger in (("--out", "out", False), ("--append-log", "append_log", True)):
+        path = getattr(args, attr)
+        if path:
+            problem, confirmed = checked_write_target(label, path, ledger=ledger)
+            if problem:
+                return problem
+            checked[attr] = confirmed
+    for attr, confirmed in checked.items():
+        setattr(args, attr, confirmed)
+    outputs = [("--out", args.out, False), ("--append-log", args.append_log, True)]
+    inputs = [("--plan", args.plan), ("--system-file", args.system_file), ("--log", args.log)]
+    for out_label, out_path, _ in outputs:
+        for in_label, in_path in inputs:
+            if not out_path or not in_path:
+                continue
+            if out_label == "--append-log" and in_label == "--log":
+                continue
+            if _same_path(out_path, in_path):
+                return (f"{out_label} {_ascii(out_path, 300)} is the same file as {in_label}; "
+                        "refusing before anything is deleted or written.")
+    return None
 
 
 class InputRefused(SystemExit):
@@ -1300,15 +2371,17 @@ def read_confined_bytes(path, label):
 
     Three refusals, in the order that gives the most useful message:
 
-    1. outside the roots _confined_roots() allows -- the repo, `<repo>/.claudex-tmp/`
-       and an explicitly named CLAUDEX_SCRATCH_DIR. NOT the OS temp dir, which this
-       docstring claimed until CodeRabbit read it against the code (2026-08-30);
+    1. outside the roots _confined_roots() allows -- the review root, `<root>/.claudex-tmp/`
+       and CLAUDEX_SCRATCH_DIR when it is absolute, exists and lies in the review root or
+       strictly below the temp dir (POSIX: private). NOT the OS temp dir itself, which
+       this docstring claimed until CodeRabbit read it against the code (2026-08-30);
     2. a name that reads as a credential store -- the requested spelling, and on Windows
        again the canonical name of the open handle (an 8.3 alias is no way around it);
     3. larger than MAX_INPUT_BYTES;
-    4. not a regular file, reached through a link below its root, or not the same file
-       on the open handle as at the check (R2 finding 8: a swap between check and open,
-       a FIFO that would block) -- see _open_confined().
+    4. not a regular file, hard-linked to a second name (plan C.2), reached through a
+       link below its root, or not the same file on the open handle as at the check (R2
+       finding 8: a swap between check and open, a FIFO that would block) -- see
+       _open_confined().
 
     The size cap is not politeness -- an oversized input is read whole into memory
     and then paid for at every provider in the chain.
@@ -1345,6 +2418,8 @@ def read_confined_bytes(path, label):
         if not stat.S_ISREG(fst.st_mode) or (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev):
             raise InputRefused(f"{label}: {resolved} changed between the check and the read; "
                              "refusing.")
+        if fst.st_nlink > 1:  # plan C.2, again on the open handle
+            raise InputRefused(f"{label}: {resolved} is hard-linked to another name; refusing.")
         # The credential rule again, on the name the OPEN handle carries: on Windows an
         # 8.3 alias (CREDEN~1.JSO) opens `credentials.json` while the requested spelling
         # passes the check above (gate finding SECURITY-2). Checked before any byte is read.
@@ -1428,7 +2503,7 @@ _CONFINED_READ_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "
                         | getattr(os, "O_NONBLOCK", 0))
 
 
-def _open_confined(root, parts, label, shown):
+def _open_confined(root, parts, label, shown, max_bytes=None):
     """(fd, stat) of root/parts, opened without following any link BELOW the root.
 
     POSIX: the root is opened once and every directory below it relative to the handle
@@ -1437,7 +2512,8 @@ def _open_confined(root, parts, label, shown):
     FIFO can neither pass nor block. Swapping a component after the check cannot
     redirect the read. Windows has no dir_fd: lstat per component, reparse points
     refused, path-based open; the caller's fstat identity check catches a swapped leaf
-    (the R5-1 residual hunt_io.py documents for a swapped directory applies)."""
+    (the R5-1 residual hunt_io.py documents for a swapped directory applies).
+    `max_bytes` adds a smaller ceiling for policy files (_read_policy_file)."""
     def refuse(why):
         raise InputRefused(f"{label}: {shown} {why}; refusing.")
 
@@ -1446,10 +2522,30 @@ def _open_confined(root, parts, label, shown):
             refuse("is a link or reparse point")
         if not stat.S_ISREG(st.st_mode):
             refuse("is not a regular file")
+        if st.st_nlink > 1:
+            # Plan C.2 (F7): a second name for the same data -- a hard link with a harmless
+            # name on a file outside the roots or with a credential name.
+            refuse("is hard-linked to another name")
+        if max_bytes is not None and st.st_size > max_bytes:
+            # A policy file (_read_policy_file): its own, smaller ceiling.
+            refuse(f"is {st.st_size} bytes, over the {max_bytes}-byte ceiling")
         if st.st_size > MAX_INPUT_BYTES:
             raise InputRefused(
                 f"{label}: {shown} is {st.st_size} bytes, over the {MAX_INPUT_BYTES}-byte "
                 f"ceiling. Trim it — every provider in the chain would be billed for it.")
+
+    def open_checked(opener):
+        # The leaf passed its check: from here on a failure -- the file gone included --
+        # is "cannot open what was checked", never absence. The cause is deliberately
+        # not chained, so _read_policy_file() cannot read it as a FileNotFoundError and
+        # drop a narrowing file it already found (inspection R1 finding 7).
+        if _AFTER_CONFINED_CHECK:
+            _AFTER_CONFINED_CHECK()
+        try:
+            return opener()
+        except OSError as exc:
+            raise InputRefused(f"{label}: {shown} passed the check but cannot be opened "
+                               f"({exc.strerror or type(exc).__name__}); refusing.") from None
 
     anchored = (os.name != "nt" and hasattr(os, "O_DIRECTORY")
                 and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd)
@@ -1464,9 +2560,8 @@ def _open_confined(root, parts, label, shown):
                     dfd = nxt
                 st = os.stat(parts[-1], dir_fd=dfd, follow_symlinks=False)
                 check_leaf(st)
-                if _AFTER_CONFINED_CHECK:
-                    _AFTER_CONFINED_CHECK()
-                return os.open(parts[-1], _CONFINED_READ_FLAGS, dir_fd=dfd), st
+                return open_checked(
+                    lambda: os.open(parts[-1], _CONFINED_READ_FLAGS, dir_fd=dfd)), st
             finally:
                 os.close(dfd)
         current = Path(root)
@@ -1477,9 +2572,7 @@ def _open_confined(root, parts, label, shown):
                 refuse(f"has a link, reparse point or non-directory at {part!r}")
         st = os.lstat(current / parts[-1])
         check_leaf(st)
-        if _AFTER_CONFINED_CHECK:
-            _AFTER_CONFINED_CHECK()
-        return os.open(current / parts[-1], _CONFINED_READ_FLAGS), st
+        return open_checked(lambda: os.open(current / parts[-1], _CONFINED_READ_FLAGS)), st
     except OSError as exc:
         raise InputRefused(f"{label}: cannot read {shown}: {exc}") from exc
 
@@ -1534,18 +2627,24 @@ class ProviderError(Exception):
         self.terminal = terminal
 
 
-def run_review(p, args, plan_hash, user_content, plan_text=None):
+def system_prompt_for(args):
+    """The system message of a request: --system-file, else the built-in prompt."""
+    if args.system_file:
+        return read_confined(args.system_file, "--system-file")
+    return AC_PLAN_SYSTEM_PROMPT if getattr(args, "attack_classes", None) == "plan" else SYSTEM_PROMPT
+
+
+def run_review(p, args, plan_hash, user_content, plan_text=None, system_prompt=None):
     """One review call against one provider. Returns the exit code.
 
     Raises ProviderError on transport/HTTP failure so a chain can move on. In the
     attack-class modes the effective DECISION is stored on `args.decision` and goes
-    into the same log entry as the report.
+    into the same log entry as the report. `system_prompt` is the text _review() already
+    read and scanned (plan B.11); it is read here only when a caller passes none.
     """
     ac_mode = getattr(args, "attack_classes", None)
-    if args.system_file:
-        system_prompt = read_confined(args.system_file, "--system-file")
-    else:
-        system_prompt = AC_PLAN_SYSTEM_PROMPT if ac_mode == "plan" else SYSTEM_PROMPT
+    if system_prompt is None:
+        system_prompt = system_prompt_for(args)
     payload = json.dumps({
         "model": p["model"],
         "messages": [
@@ -1558,9 +2657,12 @@ def run_review(p, args, plan_hash, user_content, plan_text=None):
     }).encode("utf-8")
 
     chat_url = p["base_url"] + "/chat/completions"
-    check_egress(chat_url)  # the request that actually carries the plan
-    req = urllib.request.Request(chat_url, data=payload, headers=auth_headers(p))
     try:
+        # The request that actually carries the plan. Inside the try (plan B.6, F9): the
+        # policy is read again here, and a release revoked since preflight is a terminal
+        # provider error the chain records and moves past -- not a traceback.
+        check_egress(chat_url, review_root=_REVIEW_ROOT)
+        req = urllib.request.Request(chat_url, data=payload, headers=auth_headers(p))
         with _opener(chat_url).open(req, timeout=p["timeout"]) as resp:
             body = json.load(resp)
     except (EgressDenied, AllowlistUnreadable) as exc:
@@ -1817,17 +2919,28 @@ def _is_link_or_reparse(st):
         getattr(st, "st_file_attributes", 0) & _REPARSE_POINT)
 
 
+def _alias_spelling_problem(label, path):
+    """Reason to refuse a Windows alias or stream spelling of the leaf name, else None.
+    Lexical, on the name AS GIVEN: abspath() on Windows already drops a trailing dot or
+    space, so this must run before any normalisation (checked_write_target)."""
+    base = os.path.basename(str(path))
+    if (base and (base[-1] in ". " or ":" in base or re.search(r"~\d", base)
+                  or any(ord(c) < 32 or ord(c) == 127 for c in base))):
+        return (f"{label} {path} uses a Windows alias or stream spelling (trailing dot "
+                "or space, ':', 8.3 '~<digit>' name, control character); refusing it "
+                "on every OS because it would address a file under a different lock.")
+    return None
+
+
 def _refuse_outputs(out, log):
     """Reason to refuse these output names before anything is touched, else None."""
     named = [("--out", out)] if out else []
     named.append(("--append-log", log))
     for label, path in named:
+        alias = _alias_spelling_problem(label, path)
+        if alias:
+            return alias
         base = os.path.basename(str(path))
-        if (base and (base[-1] in ". " or ":" in base or re.search(r"~\d", base)
-                      or any(ord(c) < 32 or ord(c) == 127 for c in base))):
-            return (f"{label} {path} uses a Windows alias or stream spelling (trailing dot "
-                    "or space, ':', 8.3 '~<digit>' name, control character); refusing it "
-                    "on every OS because it would address a file under a different lock.")
         low = base.lower()
         for suffix in (LOCK_SUFFIX, PART_SUFFIX):
             if low.endswith(suffix):
@@ -2169,7 +3282,8 @@ def main():
     ap.add_argument("--plan", help="plan file (inlined into the prompt)")
     ap.add_argument("--log", help="review log so far (inlined; replaces the "
                                   "resumed-session memory the primary reviewer had)")
-    ap.add_argument("--reviewer", help="profile name (default: first of CLAUDEX_REVIEWERS)")
+    ap.add_argument("--reviewer", help="profile name, one of CLAUDEX_REVIEWERS in "
+                                       "~/.claudex/fallback.env (default: the first)")
     ap.add_argument("--chain", action="store_true",
                     help="walk CLAUDEX_REVIEWERS in order: preflight each, use the "
                          "first viable one, move on when a provider is out of "
@@ -2198,7 +3312,8 @@ def main():
     ap.add_argument("--min-findings", type=int, default=None,
                     help="legacy modes, round 1: an APPROVED with fewer numbered findings "
                          "is treated as a rubber stamp (exit 3); default "
-                         "CLAUDEX_FALLBACK_MIN_FINDINGS, else 3. Not used with "
+                         "CLAUDEX_FALLBACK_MIN_FINDINGS (an integer >= 3), else 3. May "
+                         "only raise that minimum, never lower it. Not used with "
                          "--attack-classes")
     ap.add_argument("--attack-classes", choices=("plan", "exposure"),
                     help="attack-class mode (plan T29a): the reply must end in the AC1..AC10 "
@@ -2211,6 +3326,10 @@ def main():
                     help="attack-class modes: attempt number for the decision table "
                          "(exposure: an UNSAFE signal is unsafe on every attempt; only "
                          "without one is an incomplete block 1 -> rerun, 2 -> no-review)")
+    ap.add_argument("--review-root",
+                    help="REQUIRED except with --list: the review root (\"$TARGET\"), which "
+                         "must be the working directory itself, alias-free. The policy "
+                         "chain, the read roots and the write roots derive from it")
     ap.add_argument("--list", action="store_true", help="list configured reviewers and exit")
     ap.add_argument("--check", action="store_true",
                     help="preflight all configured reviewers (reachability/auth/"
@@ -2237,12 +3356,26 @@ def main():
             # The environment default is read here, in the one mode that uses it: an
             # invalid value used to raise a traceback while the parser was still being
             # built, even in the attack-class modes, which ignore it (gate-2 QUALITY-2).
-            if args.min_findings is None:
-                raw = os.environ.get("CLAUDEX_FALLBACK_MIN_FINDINGS", "3")
+            # Plan B.8 (F22, F39): the trusted minimum is the variable when set (an
+            # integer >= MIN_FINDINGS_FLOOR, never silently raised), else the floor; the
+            # argument is taken only when it is at least that high. Both can only RAISE
+            # the bar -- a rubber stamp with zero findings is no longer one flag away.
+            floor = MIN_FINDINGS_FLOOR
+            raw = os.environ.get("CLAUDEX_FALLBACK_MIN_FINDINGS")
+            if raw is not None:
                 try:
-                    args.min_findings = int(raw)
+                    floor = int(raw)
                 except ValueError:
                     ap.error(f"CLAUDEX_FALLBACK_MIN_FINDINGS must be an integer, not {_ascii(raw, 40)!r}")
+                if floor < MIN_FINDINGS_FLOOR:
+                    ap.error(f"CLAUDEX_FALLBACK_MIN_FINDINGS must be at least "
+                             f"{MIN_FINDINGS_FLOOR}, not {floor}; it can only raise the minimum")
+            if args.min_findings is None:
+                args.min_findings = floor
+            elif args.min_findings < floor:
+                ap.error(f"--min-findings {args.min_findings} is below the trusted minimum "
+                         f"{floor} (CLAUDEX_FALLBACK_MIN_FINDINGS, else {MIN_FINDINGS_FLOOR}); "
+                         "it can only raise it")
     except _UsageError as exc:
         return _usage_no_review(ap, str(exc))
     if args.attack_classes:
@@ -2285,12 +3418,40 @@ def _main_attack_classes(args, ap):
 
 
 def _main(args, ap):
-    load_dotenv()
+    global _REVIEW_ROOT
+    # Plan H.4: every mode that sends or writes names its review root, and it must be the
+    # working directory itself. Checked first, before profiles, inputs or outputs.
+    if args.review_root is None:
+        if not args.list:
+            ap.error("--review-root is required (the review root, run from it: "
+                     "env -C \"$TARGET\" ... --review-root \"$TARGET\"); only --list "
+                     "goes without it")
+    else:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            print("ERROR: --review-root: the working directory cannot be determined.")
+            return 2
+        problem = review_root_problem(args.review_root, cwd)
+        if problem:
+            print(f"ERROR: {problem}")
+            return 2
+        _REVIEW_ROOT = cwd
+
+    # Profiles come from ~/.claudex/fallback.env only; a working-directory .env is never
+    # opened (plan B.1). An unreadable or unsafe user file stops here, before anything
+    # else happens.
+    try:
+        _profile_store()
+    except InputRefused as exc:
+        print(f"ERROR: reviewer profiles: {_ascii(exc, 2000)}")
+        return 2
 
     if args.list or args.check:
         names = reviewer_names()
         if not names:
-            print("No reviewers configured (CLAUDEX_REVIEWERS / CLAUDEX_REVIEWER_*_BASE_URL).")
+            print("No reviewers configured (CLAUDEX_REVIEWERS / CLAUDEX_REVIEWER_*_BASE_URL "
+                  f"in {PROFILE_FILE_SHOWN})." + _no_reviewers_hint())
             return 2
         worst = 0
         for n in names:
@@ -2318,8 +3479,20 @@ def _main(args, ap):
         # remembered to pass it.
         ap.error("--append-log is required: every fallback round is recorded, "
                  "including the invalid ones. Name the review log.")
+    if args.reviewer is not None:
+        # B.10: --reviewer picks from the chain the user configured; a profile that is
+        # defined but left out of CLAUDEX_REVIEWERS cannot be selected directly.
+        # Checked before any output is touched.
+        names = reviewer_names()
+        if args.reviewer not in names:
+            print(f"ERROR: --reviewer {_ascii(args.reviewer, 60)!r} is not in the configured "
+                  f"chain (CLAUDEX_REVIEWERS in {PROFILE_FILE_SHOWN}: "
+                  f"{', '.join(names) or 'none'}).")
+            return 2
 
-    refusal = _refuse_outputs(args.out, args.append_log)
+    # Plan H.1: write roots and collisions first, then the leaf checks -- all of it
+    # before a lock is taken or --out is cleared in _review().
+    refusal = _refuse_write_targets(args) or _refuse_outputs(args.out, args.append_log)
     if refusal:
         print(f"ERROR: {refusal}")
         return 2
@@ -2350,7 +3523,8 @@ def _review(args):
         candidates = [name] if name else []
     if not candidates:
         print("ERROR: No fallback reviewer configured. Set CLAUDEX_REVIEWERS and a "
-              "CLAUDEX_REVIEWER_<NAME>_* profile (see .env.example).")
+              f"CLAUDEX_REVIEWER_<NAME>_* profile in {PROFILE_FILE_SHOWN} (see .env.example)."
+              + _no_reviewers_hint())
         return 2
 
     # ONE read of the plan: hash and prompt come from the same bytes (plan T29a, B.7).
@@ -2361,18 +3535,33 @@ def _review(args):
     plan_text = decode_text(plan_bytes)  # reaches the check only as run_review's parameter
     # read_confined, not read_text: everything joined here is inlined into a
     # prompt bound for a remote model.
-    user_parts = []
+    # Composed from labelled sections, so a scan finding names the input and its own line
+    # (inspection R1 finding 11); the text is the same as before.
+    sections = []
     if args.log:
-        user_parts.append(
-            "Review history so far (earlier findings and the planner's "
-            "responses — check whether they are addressed, and find what is "
-            "new):\n=== BEGIN LOG ===\n" + read_confined(args.log, "--log")
-            + "\n=== END LOG ===\n")
-    user_parts.append(
-        f"Review round {args.round_no}. The plan under review "
-        f"(SHA256 {plan_hash[:16]}):\n=== BEGIN PLAN ===\n"
-        + plan_text + "\n=== END PLAN ===")
-    user_content = "\n".join(user_parts)
+        sections += [
+            ("Review history so far (earlier findings and the planner's "
+             "responses — check whether they are addressed, and find what is "
+             "new):\n=== BEGIN LOG ===\n", None),
+            (read_confined(args.log, "--log"), "--log"),
+            ("\n=== END LOG ===\n\n", None)]
+    sections += [
+        (f"Review round {args.round_no}. The plan under review "
+         f"(SHA256 {plan_hash[:16]}):\n=== BEGIN PLAN ===\n", None),
+        (plan_text, "--plan"),
+        ("\n=== END PLAN ===", None)]
+    user_content, user_sources = compose_sections(sections)
+    # Read ONCE: the text that is scanned is the text that is sent (plan B.11).
+    system_prompt = system_prompt_for(args)
+    system_label = "--system-file" if args.system_file else "built-in system prompt"
+    scanned = []
+
+    def scan():
+        # Lazily, at most once per run: only a profile that needs it starts gitleaks.
+        if not scanned:
+            scanned.append(scan_request([(system_label, system_prompt),
+                                         ("user message", user_content, user_sources)]))
+        return scanned[0]
 
     for name in candidates:
         try:
@@ -2382,6 +3571,15 @@ def _review(args):
                 print(f"ERROR: {exc}")
                 return 2  # config error — keep the documented exit-code contract
             print(f"CHAIN: skipping '{name}' — {exc}")
+            continue
+
+        # Plan B.11: before ANY contact with this provider, preflight included.
+        refusal = scan_refusal(p, scan)
+        if refusal:
+            if not args.chain:
+                print(f"ERROR: {name}: {refusal}")
+                return 2
+            print(f"CHAIN: skipping '{name}' -- {refusal}")
             continue
 
         ok, detail = preflight(p)
@@ -2402,7 +3600,7 @@ def _review(args):
         while attempts:
             attempts -= 1
             try:
-                return run_review(p, args, plan_hash, user_content, plan_text)
+                return run_review(p, args, plan_hash, user_content, plan_text, system_prompt)
             except ProviderError as exc:
                 kind = "terminal" if exc.terminal else "transient"
                 print(f"{'CHAIN: ' if args.chain else 'ERROR: '}{name}: {exc} [{kind}]")

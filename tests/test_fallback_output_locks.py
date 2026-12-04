@@ -21,8 +21,11 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import codex_ro  # noqa: E402
 import fallback_review  # noqa: E402
+from _fallback_home import FallbackHome  # noqa: E402
 
 REPLY = "1. a\n2. b\n3. c\nVERDICT: REVISE"
 IS_WINDOWS = os.name == "nt"
@@ -64,17 +67,31 @@ class Base(unittest.TestCase):
         self.plan.write_text("the plan\n", encoding="utf-8")
         self.out = self.dir / "verdict.txt"
         self.log = self.dir / "LOG.md"
+        # Profiles live in ~/.claudex/fallback.env since 2.10.0: a throwaway home, so the
+        # real one of whoever runs this never decides the result.
+        self.home = FallbackHome(self.dir / "fh")
+        self.addCleanup(self.home.activate())
+        # Plan H.4/H.1: the run starts in its review root (`root`, real path) and names it;
+        # the outputs stay in self.dir, which is the accepted scratch (CLAUDEX_SCRATCH_DIR,
+        # strictly below the temp dir). Set after activate(), which drops CLAUDEX_*.
+        self.root = Path(os.path.realpath(self.dir / "root"))
+        self.root.mkdir()
+        os.environ["CLAUDEX_SCRATCH_DIR"] = str(self.dir)
+        here = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, here)
         saved = {n: getattr(fallback_review, n) for n in
                  ("reviewer_names", "profile", "preflight", "_opener", "read_confined", "read_confined_bytes",
-                  "load_dotenv")}
+                  "_REVIEW_ROOT", "_gitleaks_verdict")}
         self.addCleanup(lambda: [setattr(fallback_review, k, v) for k, v in saved.items()])
         fallback_review.reviewer_names = lambda: ["t"]
         fallback_review.profile = lambda name: dict(PROFILE)
         fallback_review.preflight = lambda p: (True, "ok")
         fallback_review._opener = lambda url: _Opener(REPLY)
+        # Plan B.11: the scan path runs; only the gitleaks binary is a clean stand-in.
+        fallback_review._gitleaks_verdict = lambda directory, *, repo_root, timeout=None: ("clean", [])
         fallback_review.read_confined = lambda path, label: Path(path).read_text(encoding="utf-8")
         fallback_review.read_confined_bytes = lambda path, label: Path(path).read_bytes()
-        fallback_review.load_dotenv = lambda path=".env": None
 
     def run_main(self, out="default", log="default", extra=()):
         out = self.out if out == "default" else out
@@ -82,6 +99,7 @@ class Base(unittest.TestCase):
         argv = ["fallback_review.py", "--plan", str(self.plan), "--append-log", str(log)]
         if out is not None:
             argv += ["--out", str(out)]
+        argv += ["--review-root", str(self.root)]
         argv += list(extra)
         saved = sys.argv
         sys.argv = argv
@@ -307,7 +325,11 @@ class AliasSpellingTests(Base):
             for kind in ("out", "log"):
                 code, text = self.run_main(**{kind: self.dir / name})
                 self.assertEqual(code, 2, (kind, name))
-                self.assertIn("alias", text.lower(), (kind, name))
+                # Plan H.1: an --append-log must be a `*log.md` ledger, so for the log the
+                # ledger rule refuses these spellings first; the refusal itself and the
+                # untouched directory are the point.
+                reasons = ("alias", "no review ledger") if kind == "log" else ("alias",)
+                self.assertTrue(any(r in text.lower() for r in reasons), (kind, name, text))
                 self.assertEqual(self._listing(), before, (kind, name))
 
     def test_trailing_dot_alias_cannot_bypass_a_held_lock(self):
@@ -735,12 +757,14 @@ DRIVER = textwrap.dedent('''
         "api_key": None, "temperature": 0, "max_tokens": 100, "timeout": 5}
     f.preflight = lambda p: (True, "ok")
     f._opener = lambda url: O()
+    # Plan B.11: the scan path runs; only the gitleaks binary is a clean stand-in.
+    f._gitleaks_verdict = lambda directory, *, repo_root, timeout=None: ("clean", [])
     f.read_confined = lambda p, l: Path(p).read_text(encoding="utf-8")
     f.read_confined_bytes = lambda p, l: Path(p).read_bytes()
-    f.load_dotenv = lambda path=".env": None
     sys.argv = ["fallback_review.py", "--plan", str(work / "plan.txt"),
-                "--append-log", str(work / ("log-" + tag + ".md")),
-                "--out", str(work / "verdict.txt"), "--min-findings", "0"]
+                "--append-log", str(work / (tag + "-log.md")),
+                "--out", str(work / "verdict.txt"),
+                "--review-root", sys.argv[4]]
     sys.exit(f.main())
 ''')
 
@@ -748,8 +772,9 @@ DRIVER = textwrap.dedent('''
 class ConcurrencyTests(Base):
     def _spawn(self, driver, tag):
         return subprocess.Popen(
-            [sys.executable, str(driver), str(SCRIPTS), tag, str(self.dir)],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            [sys.executable, str(driver), str(SCRIPTS), tag, str(self.dir), str(self.root)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(self.root),
+            env=self.home.env(CLAUDEX_SCRATCH_DIR=str(self.dir)))
 
     def test_two_runs_on_one_out_exactly_one_publishes_its_own_verdict(self):
         driver = self.dir / "driver.py"

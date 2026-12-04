@@ -345,13 +345,15 @@ once per round** -- `ROUND=1` in the first round, one higher in each later one -
 every later block of the round sets the same `PLAN_RUN_DIR` and `ROUND` again; no block
 increments it. `stage-plan` applies the fallback adapter's source rules (allowed roots,
 credential names, size) to the live plan, creates the copy exclusively and prints its
-hash.
+hash. It runs in the review root (`env -C "$TARGET"`): `--review-root "$TARGET"` must
+name the working directory itself (else exit 2), and `--to` must lie in the scratch
+(`<repo>/.claudex-tmp/` or the accepted `CLAUDEX_SCRATCH_DIR`).
 
 ```bash
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
-CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" \
-  stage-plan --plan "$PLAN_FILE" --to "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" || exit 2
+env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" \
+  stage-plan --review-root "$TARGET" --plan "$PLAN_FILE" --to "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" || exit 2
 ```
 
 Then write the prompt above, built from that copy, into `$PLAN_RUN_DIR/review-prompt-r$ROUND.txt` **yourself**, then:
@@ -414,8 +416,9 @@ Same rule on resume: wrapper exit 3 or exit 4 is an INVALID round, whatever the 
 ⛔ **`resume` REJECTS `-s`.** Read-only is reachable there only through `-c sandbox_mode`,
 and a LATER `-c` beats an earlier one — so a raw `codex exec resume` is one appended
 argument away from inheriting `config.toml` and writing files. The wrapper makes
-`sandbox_mode` the only one it will emit and refuses any `-c` that touches the sandbox,
-`profile` or `mcp_servers`. It also supplies stdin EOF itself, which is what the old
+`sandbox_mode` the only one it will emit and, since 2.8.0, accepts no caller `-c` but
+`model_verbosity` (`sandbox_mode`, `profile` and `mcp_servers` included, every other key
+exits 2). It also supplies stdin EOF itself, which is what the old
 `< /dev/null` was for: `codex exec` reads stdin *in addition to* the prompt and hangs
 forever at ~0% CPU under a non-interactive driver without it.
 
@@ -520,11 +523,11 @@ echo "DECISION=$DECISION"
 
 Full protocol: [FALLBACK.md](../../FALLBACK.md). The short form:
 
-- **Before round 1**, check the quota: `python scripts/codex_usage.py` reads the remaining 5-hour/weekly windows and reset times from Codex's local session rollouts (no API call). Exit 1 → don't start; tell the user when Codex comes back.
+- **Before round 1**, check the quota: `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"` reads the remaining 5-hour/weekly windows and reset times from Codex's local session rollouts (no API call). Exit 1 → don't start; tell the user when Codex comes back.
 - **Terminal-failure signals** mid-loop: 429/"usage limit"/401 in the stderr file, or an empty verdict file on exit 0 twice in a row (once = stumble, retry one time).
 - **No blind retries.** Halt, state cause + reset time, and let the USER pick — never automatically, never silently:
   1. **Wait** — resume the same `$THREAD_ID` after the reset (session memory survives).
-  2. **Switch** to a configured fallback reviewer: the **plugin** adapter in its attack-class mode (blocks after this list) — any OpenAI-compatible endpoint (LM Studio/Ollama local, OpenRouter, OpenAI, Gemini, Anthropic; profiles in `.env`, see `.env.example`). It sees only plan+log text (read-only by construction), is judged by the same coverage checker as a Codex round (in this mode the complete closing block replaces the old round-1 minimum finding count), and binds the verdict to the plan's SHA256. It writes the round into `LOG_FILE` itself as `## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)`, invalid attempts included — the approval is weaker than a repo-reading Codex round and the log says so in the heading. **`--append-log` is required**, and `--plan` takes this round's sent copy of the resolved `PLAN_FILE`, never a literal `PLAN.md`; both were once wrong here, which would have failed the escape hatch on its own argument check. A remote reviewer additionally needs `CLAUDEX_EGRESS_ALLOW=<host>` — loopback profiles need nothing.
+  2. **Switch** to a configured fallback reviewer: the **plugin** adapter in its attack-class mode (blocks after this list) — any OpenAI-compatible endpoint (LM Studio/Ollama local, OpenRouter, OpenAI, Gemini, Anthropic; profiles in `~/.claudex/fallback.env`, template `.env.example` — a repo `.env` is no longer read). It sees only plan+log text (read-only by construction), is judged by the same coverage checker as a Codex round (in this mode the complete closing block replaces the old round-1 minimum finding count), and binds the verdict to the plan's SHA256. It writes the round into `LOG_FILE` itself as `## Round <n> — <model> (via <reviewer>, fallback — plan-text only, no repo access)`, invalid attempts included — the approval is weaker than a repo-reading Codex round and the log says so in the heading. **`--append-log` is required**, and `--plan` takes this round's sent copy of the resolved `PLAN_FILE`, never a literal `PLAN.md`; both were once wrong here, which would have failed the escape hatch on its own argument check. A remote reviewer's host must additionally be released in `~/.claudex/allowed_egress.yaml` (`CLAUDEX_EGRESS_ALLOW`, `CLAUDEX_EGRESS_ALLOWLIST` and a repo `config/allowed_egress.yaml` can only narrow that release) — loopback profiles need nothing.
   3. **Skip** — Phase 2 ends without a verdict; log `## Review skipped — Codex quota exhausted (<window>, resets <time>), decided by <user>` and take the plan to sign-off marked **not cross-reviewed**. Same doctrine as `inspect=off`: skipping yes, silent skipping never.
 
 The fallback round, when the user picked it:
@@ -532,7 +535,9 @@ The fallback round, when the user picked it:
 <!-- claudex-plan-fallback:begin -->
 ```bash
 # Plan rounds never start a repo copy of the adapter (plan T29a, B.7): the adapter is the
-# plugin file, run isolated, and only when adapter-check lets it.
+# plugin file, run isolated, and only when adapter-check lets it. It runs in the review
+# root: --review-root must be the working directory itself (plan 2026-12-02 H.4), and with
+# env -C a relative LOG_FILE is read from there.
 : "${PLAN_RUN_DIR:?set PLAN_RUN_DIR to the path the mktemp block printed}"
 : "${ROUND:?set ROUND to this round number: ROUND=1, then one higher per round}"
 : "${LOG_FILE:?set LOG_FILE to the review log the round is appended to}"
@@ -543,9 +548,10 @@ DECISION_OUT="$PLAN_RUN_DIR/adapter-r$ROUND.txt"
 DECISION_EXIT=2
 : > "$DECISION_OUT"
 if [ -n "$ADAPTER" ]; then
-  CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
-    --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" --round "$ROUND" \
-    --append-log "$LOG_FILE" --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt" > "$DECISION_OUT"
+  env -C "$TARGET" CLAUDEX_SCRATCH_DIR="$SCRATCH_DIR" python -I -B "$ADAPTER" --attack-classes plan \
+    --review-root "$TARGET" --plan "$PLAN_RUN_DIR/plan-sent-r$ROUND.md" --log "$LOG_FILE" \
+    --round "$ROUND" --append-log "$LOG_FILE" \
+    --out "$PLAN_RUN_DIR/fallback-verdict-r$ROUND.txt" > "$DECISION_OUT"
   DECISION_EXIT=$?
 fi
 ```
@@ -558,8 +564,11 @@ the decision is `no-review`, with the message "local fallback adapter is modifie
 disabled until you confirm the switch to the plugin adapter". The user confirms once per
 repo with the line `fallback_adapter_switch_ok: <repo realpath>` in `~/.claude/claudex.yaml`.
 The value is the fully qualified path `adapter-check` prints, compared as written (an alias confirms nothing).
-The repo copy is never started for plan or exposure rounds; the other modes (DoD, docs) are
-unchanged.
+The repo copy is never started, in no mode: plan and exposure rounds go through this gate,
+and the DoD and docs gates call the plugin adapter
+(`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`) directly (plan 2026-12-02 D).
+`--append-log` must name the review ledger (`*log.md`, never `AGENTS.md`, `CLAUDE.md`, a
+`SKILL.md` or a file under `skills/`, `.claude/`, `.codex/`); `--out` must lie in the scratch.
 
 Run the block above and then the `claudex-coverage-decision` block (above) in the same Bash call. The adapter checks
 the answer itself, writes report **and** `effective decision: <DECISION>` into one log entry
@@ -722,7 +731,7 @@ Opt-out: `inspect=off` at invocation or the user declining at Resolution. Skippi
 
 After the cross-inspection (whichever model built), run the **`code-review`** skill as the acceptance gate: a fresh read-only Codex session judges the finished work on `dod` (everything implemented, Definition of Done met), `quality` (readability, clean code, documentation) and `security` — each with its own verdict line, findings arbitrated by Claude, appended to the same `LOG_FILE`. Invoke with `SPEC_FILE=<PLAN_FILE>`, the same `LOG_FILE` and `scope=dod,quality,security` (add `docs,tests` when behaviour changed).
 
-**Default on, never a blocker.** It runs unless the user opts out for this run, or it cannot run: check `python scripts/codex_usage.py` first; with the quota out, the user picks wait / fallback reviewer / skip ([FALLBACK.md](../../FALLBACK.md)). A skip is logged as `## Closing gate skipped — <reason>` and the plan's marker set to `claudex-gate: skipped`; after a run it is set to `claudex-gate: done`. What is not allowed is ending the build without either. (Until 2026-09-18 this said "offer it, don't force it" — and across every recorded run it was never offered once.)
+**Default on, never a blocker.** It runs unless the user opts out for this run, or it cannot run: check `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"` first; with the quota out, the user picks wait / fallback reviewer / skip ([FALLBACK.md](../../FALLBACK.md)). A skip is logged as `## Closing gate skipped — <reason>` and the plan's marker set to `claudex-gate: skipped`; after a run it is set to `claudex-gate: done`. What is not allowed is ending the build without either. (Until 2026-09-18 this said "offer it, don't force it" — and across every recorded run it was never offered once.)
 
 **One exception: a change that faces the network.** If the built diff touches routes, authentication, sessions, webhooks, `ports:`, proxy/tunnel or DNS config, `code-review` is **required** before the human gate, and its exposure pass runs with it — a separate session on the `exposure-review` role (own model and effort, `python "${CLAUDE_PLUGIN_ROOT}/scripts/claudex_roles.py" --spec exposure-review`) that judges only the exposed components with verdict `EXPOSURE: SAFE/UNSAFE`. `UNSAFE` blocks the commit. Say at the gate whether the pass ran; an exposed change without it is presented as *not reviewed*, not as done.
 
@@ -736,7 +745,7 @@ After the cross-inspection (whichever model built), run the **`code-review`** sk
 - Claude is final arbiter on every REVISE — incorporate good critiques, reject bad ones *with a logged reason*. Don't cave to everything (defeats the cross-model check) and don't ignore it (defeats the point).
 - Code only after the user's final sign-off.
 - **Every resolved plan carries the gate anchor** (`claudex-gate: pending; due-after: <last plan step>` + the closing-gate section, see Resolution), and a finished build flips its state word to `done` or `skipped` — never leaves it pending. `pending` *before* the due point is the normal state, not a debt: the gate is due after the last step, and running it earlier buys a foregone `INCOMPLETE`.
-- `LOG_FILE` is the deliverable — keep the whole argument. **Findings ledger rule:** every reviewer output — Phase 2 rounds, a fallback round (valid or an INVALID attempt, labeled as such), an optional cold-read, the post-build inspection, any recheck, and every `code-review` pass — is appended to `LOG_FILE` **verbatim, at the moment it arrives**, followed by Claude's per-finding disposition (accepted → what changed / rejected → why). Nothing about a review lives only in the chat transcript; if it isn't in the log, it didn't happen. `scripts/fallback_review.py --append-log <LOG_FILE>` does this mechanically for fallback rounds.
+- `LOG_FILE` is the deliverable — keep the whole argument. **Findings ledger rule:** every reviewer output — Phase 2 rounds, a fallback round (valid or an INVALID attempt, labeled as such), an optional cold-read, the post-build inspection, any recheck, and every `code-review` pass — is appended to `LOG_FILE` **verbatim, at the moment it arrives**, followed by Claude's per-finding disposition (accepted → what changed / rejected → why). Nothing about a review lives only in the chat transcript; if it isn't in the log, it didn't happen. The plugin adapter's `--append-log <LOG_FILE>` does this mechanically for fallback rounds.
 - `CONTEXT.md` stays a glossary only — never implementation details.
 
 ## What NOT to do

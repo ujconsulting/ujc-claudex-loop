@@ -7,7 +7,8 @@ Always started by its absolute plugin path, isolated and without bytecode:
         --answer <file> [--plan <file>] [--attempt 1|2]
     python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" scan-verdict --repo <root> --dir <path>
     python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" adapter-check --repo <root>
-    python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan --plan <file> --to <copy>
+    env -C "$TARGET" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" stage-plan \
+        --plan <file> --to <copy> --review-root "$TARGET"
 
 check
     Reads the answer (and in plan mode the plan copy the prompt was built from) ONCE and
@@ -325,8 +326,36 @@ def cmd_stage_plan(a) -> int:
     """Make the round's sent copy of the plan through the adapter's confined reader: the
     same roots, credential-name and size rules the fallback applied to the live plan, so
     a copy in the scratch dir cannot launder a file the adapter would have refused. The
-    copy is created exclusively and never replaces an existing file (plan T29a, B.7)."""
+    copy is created exclusively and never replaces an existing file (plan T29a, B.7).
+
+    Plan 2026-12-02 H.4/H.1: `--review-root` is required and must be the working
+    directory itself; the read roots derive from it, and `--to` must lie in the scratch
+    (`<root>/.claudex-tmp/` or an accepted CLAUDEX_SCRATCH_DIR), never elsewhere in the
+    review root, never under a policy file name -- checked before anything is read or
+    created."""
     fr = _load("fallback_review")
+    if not a.review_root:
+        _out(["STAGE: refused", "REASON: --review-root is required (run from the review "
+              "root: env -C \"$TARGET\" ... --review-root \"$TARGET\")"])
+        return 2
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        _out(["STAGE: refused", "REASON: the working directory cannot be determined"])
+        return 2
+    problem = fr.review_root_problem(a.review_root, cwd)
+    if problem:
+        _out(["STAGE: refused", f"REASON: {problem.splitlines()[0]}"])
+        return 2
+    fr._REVIEW_ROOT = cwd
+    # Only the path the component check confirmed is created, written and removed --
+    # never the name as given, which a `..` after a link could move (inspection R1, 4).
+    problem, target = fr.checked_write_target("--to", a.to)
+    if problem is None and fr._same_path(target, a.plan):
+        problem = "--to is the same file as --plan"
+    if problem:
+        _out(["STAGE: refused", f"REASON: {problem}"])
+        return 2
     try:
         data = fr.read_confined_bytes(a.plan, "--plan")
     except SystemExit as exc:
@@ -334,9 +363,9 @@ def cmd_stage_plan(a) -> int:
         return 1
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(a.to, flags, 0o600)
+        fd = os.open(target, flags, 0o600)
     except OSError as exc:
-        _out(["STAGE: refused", f"REASON: cannot create {a.to} exclusively: {exc}"])
+        _out(["STAGE: refused", f"REASON: cannot create {target} exclusively: {exc}"])
         return 2
     # A failed write or close must not leave a partial copy behind: it would block the
     # retry at the same round path and could pass for a complete one (gate-2 QUALITY-1).
@@ -348,8 +377,8 @@ def cmd_stage_plan(a) -> int:
         fh.close()
     except OSError as exc:
         _close_quietly(fh, fd)
-        _discard_own(a.to, own)
-        _out(["STAGE: refused", f"REASON: cannot write {a.to}: {exc}"])
+        _discard_own(target, own)
+        _out(["STAGE: refused", f"REASON: cannot write {target}: {exc}"])
         return 2
     _out(["STAGE: ok", f"SHA256: {hashlib.sha256(data).hexdigest()}"])
     return 0
@@ -400,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
     g = sub.add_parser("stage-plan")
     g.add_argument("--plan", required=True)
     g.add_argument("--to", required=True)
+    g.add_argument("--review-root", help="REQUIRED: the review root, which must be the "
+                                         "working directory itself (plan H.4)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as exc:

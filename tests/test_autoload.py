@@ -68,9 +68,38 @@ class NoOpTests(unittest.TestCase):
         self.assertEqual(detail, "", "loading a model on someone else's server is nonsense")
 
 
-class AutoloadTests(unittest.TestCase):
+FAKE_LMS = str(Path(__file__).resolve().parent / "no-such-dir" / "lms")
+
+
+def _no_process(*_a, **_k):
+    raise AssertionError("a real process would have been started")
+
+
+def _no_http(*_a, **_k):
+    raise AssertionError("a real HTTP request would have been sent")
+
+
+class _Guarded(unittest.TestCase):
+    """Safety net under every test: no real `lms`, no process, no HTTP request.
+
+    The adapter finds `lms` through _trusted_lms() (plan B.7), so patching shutil no
+    longer reaches it -- on a machine with LM Studio installed the real lms.exe would be
+    found and a real model loaded. Each test overrides these defaults only inside its
+    own _Patched block; anything a test forgets to stub fails loudly instead."""
+
+    def setUp(self):
+        guard = _Patched(
+            _trusted_lms=lambda: None,
+            subprocess=type("P", (), {"run": staticmethod(_no_process)}),
+            http_get_json=_no_http,
+        )
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+
+
+class AutoloadTests(_Guarded):
     def test_a_missing_lms_cli_is_reported_not_ignored(self):
-        with _Patched(shutil=type("S", (), {"which": staticmethod(lambda _: None)})):
+        with _Patched(_trusted_lms=lambda: None):
             ok, detail = fallback_review.ensure_model_loaded(make_profile())
         self.assertFalse(ok)
         self.assertIn("not on PATH", detail)
@@ -80,7 +109,7 @@ class AutoloadTests(unittest.TestCase):
         loaded = {"data": [{"id": "qwen/qwen3.8-27b", "state": "loaded",
                             "loaded_context_length": 32768}]}
         with _Patched(
-            shutil=type("S", (), {"which": staticmethod(lambda _: "/usr/bin/lms")}),
+            _trusted_lms=lambda: FAKE_LMS,
             http_get_json=lambda *a, **k: loaded,
             subprocess=type("P", (), {"run": staticmethod(lambda *a, **k: calls.append(a))}),
         ):
@@ -103,13 +132,15 @@ class AutoloadTests(unittest.TestCase):
             return Result()
 
         with _Patched(
-            shutil=type("S", (), {"which": staticmethod(lambda _: "/usr/bin/lms")}),
+            _trusted_lms=lambda: FAKE_LMS,
             http_get_json=lambda *a, **k: loaded,
             subprocess=type("P", (), {"run": staticmethod(fake_run)}),
         ):
             ok, detail = fallback_review.ensure_model_loaded(make_profile())
         self.assertTrue(ok)
         self.assertIn("unload", " ".join(calls[0]))
+        # Plan B.7: started by the absolute path _trusted_lms() returned, never by name.
+        self.assertEqual([c[0] for c in calls], [FAKE_LMS, FAKE_LMS])
         self.assertIn("--context-length", calls[1])
         self.assertIn("32768", calls[1])
 
@@ -120,7 +151,7 @@ class AutoloadTests(unittest.TestCase):
             stderr = "no such model"
 
         with _Patched(
-            shutil=type("S", (), {"which": staticmethod(lambda _: "/usr/bin/lms")}),
+            _trusted_lms=lambda: FAKE_LMS,
             http_get_json=lambda *a, **k: {"data": []},
             subprocess=type("P", (), {"run": staticmethod(lambda *a, **k: Result())}),
         ):
@@ -138,7 +169,7 @@ class AutoloadTests(unittest.TestCase):
             raise OSError("404")
 
         with _Patched(
-            shutil=type("S", (), {"which": staticmethod(lambda _: "/usr/bin/lms")}),
+            _trusted_lms=lambda: FAKE_LMS,
             http_get_json=exploding_get,
             subprocess=type("P", (), {"run": staticmethod(lambda *a, **k: Result())}),
         ):

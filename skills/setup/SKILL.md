@@ -1,6 +1,6 @@
 ---
 name: setup
-description: "Use when a project should get the claudex-loop cross-model review (Claude plans, Codex CLI attacks the plan read-only) wired in — \"claudex-loop einbauen/einrichten\", \"Codex-Review in diesem Projekt nutzen\", \"plan-review hier verfügbar machen\", or when setting up a repo to match the reference implementation. Installs the read-only wrapper tools/codex_ro.py from the plugin (one canonical copy, drift-checked), creates the .codex/ context folder, the AGENTS.md reviewer role with a project-specific check catalogue and taboo scope, the CLAUDE.md pointer, .gitignore entries and the Codex trust entry; verifies with a live read-only Codex call. Optionally wires the quota-exhaustion fallback (codex_usage.py, fallback_review.py chain over LM Studio/OpenRouter/etc. via .env profiles — step 11)."
+description: "Use when a project should get the claudex-loop cross-model review (Claude plans, Codex CLI attacks the plan read-only) wired in — \"claudex-loop einbauen/einrichten\", \"Codex-Review in diesem Projekt nutzen\", \"plan-review hier verfügbar machen\", or when setting up a repo to match the reference implementation. Installs the read-only wrapper tools/codex_ro.py from the plugin (one canonical copy, drift-checked), creates the .codex/ context folder, the AGENTS.md reviewer role with a project-specific check catalogue and taboo scope, the CLAUDE.md pointer, .gitignore entries and the Codex trust entry; verifies with a live read-only Codex call. Optionally wires the quota-exhaustion fallback (the plugin's quota reader and fallback reviewer chain over LM Studio/OpenRouter/etc., profiles in ~/.claudex/fallback.env, remote hosts released in ~/.claudex/allowed_egress.yaml, no copy in the repo — step 11)."
 ---
 
 # claudex-loop in ein Projekt einbauen
@@ -64,7 +64,7 @@ kann kein Skript für dich tun.
 | `tools/codex_ro.py` | Wrapper, der read-only hart setzt. **Kopie**, nie Handarbeit — kanonisch liegt er im Plugin unter `scripts/codex_ro.py` |
 | Drift-Pruefung | `python "${CLAUDE_PLUGIN_ROOT}/scripts/wrapper_drift.py" --repo .` — meldet eine zurueckliegende Kopie; mit `--update --private-root <Projektordner>` hebt sie sie an |
 | PreToolUse-Hook | kommt aus dem Plugin (`hooks/wrapper_guard.py`), nichts pro Repo einzutragen — aber **verifizieren**, bevor man sich darauf beruft |
-| `tools/codex_usage.py` + `tools/fallback_review.py` (optional) | Kontingent-Ausfall: Quota-Reader + Fallback-Reviewer-Kette über `.env`-Profile (Schritt 11) |
+| `~/.claudex/fallback.env` + `~/.claudex/allowed_egress.yaml` (optional, Nutzerprofil, nicht im Repo) | Kontingent-Ausfall: Quota-Reader und Fallback-Reviewer-Kette laufen aus dem Plugin (`scripts/codex_usage.py`, `scripts/fallback_review.py`), ins Repo wird nichts kopiert (Schritt 11) |
 
 ## Ablauf
 
@@ -390,23 +390,32 @@ Damit der Loop bei erschöpftem Codex-Kontingent nicht dead-endet (issue #7, uns
 Fix: [PR #9](https://github.com/chaseai-yt/claudex-loop/pull/9)). Referenz-Repo ist
 `s100-scripte`; volles Protokoll dort in `docs/betrieb.md` des Plugins → „Kontingent-Ausfall".
 
-1. **Tools kopieren** — nicht von Hand, sondern mit demselben Werkzeug wie den
-   Wrapper: `python "${CLAUDE_PLUGIN_ROOT}/scripts/wrapper_drift.py" --repo . --update --private-root "<Projektordner>"`
-   holt `codex_ro.py`; `--update-optional` zusätzlich `codex_usage.py` (Quota-Reader)
-   und `fallback_review.py` (generischer Adapter — jeder OpenAI-kompatible Endpoint,
-   Preflight `--check`, Provider-Kette `--chain`, optionaler Modell-Auto-Load für
-   lokale Runtimes). ⚠️ `--update-optional` **überschreibt** eine lokal
-   weiterentwickelte Kopie — vorher den Diff lesen; genau daran hing am 28.08.2026
-   die Egress-Sperre eines Repos.
+1. **Nichts ins Repo kopieren.** Quota-Reader und Fallback-Adapter laufen seit 2.10.0
+   nur aus dem Plugin, isoliert (`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"`,
+   `python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`; generischer Adapter —
+   jeder OpenAI-kompatible Endpoint, Preflight `--check`, Provider-Kette `--chain`,
+   optionaler Modell-Auto-Load für lokale Runtimes). Setup legt **keine**
+   `tools/fallback_review.py` und keine `tools/codex_usage.py` mehr an: Kein Skill startet
+   eine Repo-Kopie, sie wäre wirkungslos (Plan 2026-12-02 D). Eine vorhandene Kopie
+   bleibt liegen, bis der Nutzer sie entfernt; ist sie lokal verändert, sperrt
+   `attack_classes.py adapter-check` den Fallback bis zur Bestätigung (Punkt 4).
+   `wrapper_drift.py` meldet solche Kopien weiterhin und hebt sie mit
+   `--update --update-optional --private-root <Projekte-Ordner>` an, gebraucht werden sie nicht.
 
    Ein früher hier genannter LM-Studio-Spezialfall (`lms_review.py`) ist entfallen:
    sein einziger Vorsprung, der Modell-Auto-Load, steckt jetzt als Profil-Option im
    Adapter (`*_AUTOLOAD`, `*_CONTEXT`).
-2. **`.env`-Profile** (gitignoriert! `.env` in `.gitignore` prüfen), Keys nie
-   inline — `*_API_KEY_ENV` auf eine Env-Var zeigen lassen (Vault-Regel):
+2. **Profile in `~/.claudex/fallback.env`** (Nutzerprofil, nie im Repo; Vorlage:
+   `.env.example` des Plugins). Eine `.env` im Repo oder Arbeitsverzeichnis liest der
+   Adapter nicht mehr, Profile aus der Prozessumgebung (`CLAUDEX_REVIEWER_*`) ebenfalls
+   nicht. Angenommen werden nur `CLAUDEX_REVIEWERS` und
+   `CLAUDEX_REVIEWER_<NAME>_(BASE_URL|MODEL|TEMPERATURE|MAX_TOKENS|TIMEOUT|AUTOLOAD|CONTEXT|API_KEY_ENV|LOCAL_ONLY)`.
+   Keys nie inline (`*_API_KEY` bricht ab) — `*_API_KEY_ENV` nennt eine Variable der
+   Prozessumgebung (Vault-Regel):
 
    ```text
-   CLAUDEX_REVIEWERS=lmstudio,openrouter        # = Fallback-Kette, erster gewinnt
+   # Fallback-Kette, erster gewinnt (kein Kommentar hinter einem Wert: er wuerde Teil des Werts)
+   CLAUDEX_REVIEWERS=lmstudio,openrouter
    CLAUDEX_REVIEWER_LMSTUDIO_BASE_URL=http://127.0.0.1:1234/v1
    CLAUDEX_REVIEWER_LMSTUDIO_MODEL=qwen/qwen3.8-27b
    CLAUDEX_REVIEWER_OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
@@ -414,10 +423,51 @@ Fix: [PR #9](https://github.com/chaseai-yt/claudex-loop/pull/9)). Referenz-Repo 
    CLAUDEX_REVIEWER_OPENROUTER_API_KEY_ENV=OPENROUTER_API_KEY
    ```
 
-3. **Verifizieren:** `python tools/fallback_review.py --check` — je Provider
-   Erreichbarkeit/Auth; OpenRouter zeigt echtes Restguthaben (`/credits`);
+   **Entfernte Hosts freigeben** nur in `~/.claudex/allowed_egress.yaml` (Loopback braucht
+   keine Freigabe). Fehlt die Datei, wird jeder entfernte Host abgewiesen:
+
+   ```text
+   version: 1
+   hosts:
+     - host: openrouter.ai
+       schemes: [https]
+       why: Fallback-Reviewer bei erschoepftem Codex-Kontingent
+   ```
+
+   `CLAUDEX_EGRESS_ALLOW`, `CLAUDEX_EGRESS_ALLOWLIST` und eine `config/allowed_egress.yaml`
+   im Repo (oder darüber) **schränken nur ein**, sie geben nichts frei.
+
+   **gitleaks installieren** (Voraussetzung für jeden entfernten Prüfer): Der Adapter
+   scannt vor jedem Senden genau das, was die Anfrage tragen würde (Systemprompt, Plan
+   bzw. Paket, Log), mit gitleaks und den Plugin-Regeln (`config/gitleaks.toml`). Kein
+   gitleaks auf einem vertrauenswürdigen `PATH`-Eintrag, ein Timeout oder ein Fund heißt:
+   **nichts wird gesendet** (Einzelreview Exit 2, `--chain` überspringt das Profil mit
+   Grund). Der Scan gilt auch für Loopback, weil ein lokaler Dienst weiterleiten kann.
+   Ohne gitleaks bleibt nur ein lokaler Prüfer mit
+   `CLAUDEX_REVIEWER_<NAME>_LOCAL_ONLY=1` in `~/.claudex/fallback.env` **und** einer
+   verifizierten Loopback-Adresse (die Zusage, dass dieser Dienst nichts weiterleitet);
+   auf einem entfernten Host wird `LOCAL_ONLY` ignoriert.
+
+   **Prüfen** nicht mit einem Shell-Aufruf von gitleaks: Die Shell löst den Namen über
+   den ganzen `PATH` (unter Windows auch über das Arbeitsverzeichnis) auf und belegt
+   nicht, dass der Adapter dieselbe Datei nimmt. `scan-verdict` sucht gitleaks mit
+   derselben Regel wie der Adapter (nur voll qualifizierte `PATH`-Einträge außerhalb von
+   Repo und Arbeitsverzeichnis) und startet es mit den Plugin-Regeln auf einem leeren
+   Ordner im Scratchpad:
+
+   ```bash
+   SCAN_PROBE=$(mktemp -d "$SCRATCH_DIR/gitleaks-probe.XXXXXX")
+   env -C "$TARGET" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/attack_classes.py" scan-verdict --repo "$TARGET" --dir "$SCAN_PROBE"
+   ```
+
+   Nur `SCAN: clean` (Exit 0) belegt einen gitleaks, den der Adapter akzeptiert.
+   `SCAN: no-evidence <grund>` (Exit 2) heißt: kein brauchbarer Scanner, jeder entfernte
+   Prüfer bleibt gesperrt; der Grund nennt, was fehlt.
+3. **Verifizieren** im Repo-Root (`--review-root` muss genau das Arbeitsverzeichnis sein):
+   `env -C "$TARGET" python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py" --review-root "$TARGET" --check`
+   — je Provider Erreichbarkeit/Auth; OpenRouter zeigt echtes Restguthaben (`/credits`);
    OpenAI/Gemini/Anthropic haben keine Guthaben-API (402/429 bei Nutzung gilt
-   als terminal, die Kette zieht weiter).
+   als terminal, die Kette zieht weiter). `--list` braucht kein `--review-root`.
 4. **Eckpunkte** (gelten immer): Wechsel nie automatisch/still — die
    `CLAUDEX_REVIEWERS`-Reihenfolge ist die Einwilligung, jeder Skip wird mit
    Grund ausgewiesen; Fallback-Runden im Log kennzeichnen
@@ -426,9 +476,9 @@ Fix: [PR #9](https://github.com/chaseai-yt/claudex-loop/pull/9)). Referenz-Repo 
    < 3 Befunden = ungültig — im Angriffsklassen-Modus (`--attack-classes
    plan|exposure`) verlangt `APPROVED`/`SAFE` stattdessen den vollständigen
    Abschlussblock AC1–AC10 (Exit 5 = erhalten, aber unvollständig); Verdict ist an
-   den Plan-SHA256 gebunden. Plan- und Exposure-Runden starten **nur** den
+   den Plan-SHA256 gebunden. Alle Modi starten **nur** den
    Plugin-Adapter (`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/fallback_review.py"`),
-   nie die hier installierte `tools/fallback_review.py`; eine lokal veränderte Kopie
+   nie eine früher installierte `tools/fallback_review.py`; eine lokal veränderte Kopie
    sperrt den Fallback bis zur Bestätigung `fallback_adapter_switch_ok: <repo-pfad>` in
    `~/.claude/claudex.yaml` (`attack_classes.py adapter-check`). Der Pfad muss voll
    qualifiziert sein und genau dem entsprechen, den `adapter-check` in seiner Meldung
@@ -520,7 +570,7 @@ sammeln: paralleles Anhängen an dieselbe Datei erzeugt Konflikte.
   größeren Änderungen an einer Seite die andere nachziehen.
 - **Codex-Kontingent erschöpft ≠ Dead-End** (upstream issue #7; unser Fix als
   PR eingereicht: [chaseai-yt/claudex-loop#9](https://github.com/chaseai-yt/claudex-loop/pull/9)):
-  Restkontingent lokal abfragen (`python tools/codex_usage.py` liest die
+  Restkontingent lokal abfragen (`python -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/codex_usage.py"` liest die
   `rate_limits`-Snapshots aus `~/.codex/sessions/…/rollout-*.jsonl`:
   5-h-/Wochenfenster, `used_percent`, Reset-Zeit), dann entscheidet der NUTZER:
   warten bis Reset, **Fallback-Reviewer** (s. Schritt 11), ODER Review-Phase mit

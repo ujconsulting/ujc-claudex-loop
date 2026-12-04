@@ -53,9 +53,15 @@ class ConfigOverrideTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             codex_ro.check_config_overrides(["  sandbox_mode  =danger-full-access"])
 
-    def test_a_lookalike_key_is_not_refused(self):
-        # sandbox_mode_note is a different key; refusing it would be a false positive.
-        codex_ro.check_config_overrides(["sandbox_mode_note=hello", "model_verbosity=low"])
+    def test_a_lookalike_key_is_refused_too(self):
+        # 2.8.0: an allowlist decides, not the denylist. sandbox_mode_note used to pass
+        # as "a different key"; under the allowlist every key but model_verbosity is
+        # refused, the lookalike included.
+        with self.assertRaises(SystemExit) as caught:
+            codex_ro.check_config_overrides(["sandbox_mode_note=hello"])
+        self.assertEqual(caught.exception.code, codex_ro.EXIT_REFUSED)
+        self.assertEqual(codex_ro.check_config_overrides(["model_verbosity=low"]),
+                         ['model_verbosity="low"'])
 
 
 class ArgvTests(unittest.TestCase):
@@ -126,11 +132,16 @@ def _chdir_into_private_repo(case: unittest.TestCase) -> Path:
     the repo root was missing and no write root survived the privacy screen -- the
     wrapper rightly exits 2. The rule under test is unchanged; only the assumption about
     where pytest runs is gone.
+
+    2.8.0: the repo itself is no write root any more; the checkout gets a real
+    `.claudex-tmp/`, the one write root inside it (on Linux, where /tmp is not
+    private, it is the only one).
     """
     tmp = tempfile.TemporaryDirectory()
     case.addCleanup(tmp.cleanup)
     repo = Path(tmp.name).resolve()
     (repo / ".git").mkdir()
+    (repo / ".claudex-tmp").mkdir()
     previous = os.getcwd()
     os.chdir(repo)
     case.addCleanup(os.chdir, previous)
@@ -241,9 +252,13 @@ class WriteRootTests(unittest.TestCase):
         finally:
             codex_ro._is_private_dir = original
 
-    def test_the_repo_is_always_a_write_root(self):
+    def test_the_repo_is_never_a_write_root_only_its_claudex_tmp(self):
+        """Reversed in 2.8.0 (was test_the_repo_is_always_a_write_root): the repo
+        as a write root let --out-file delete any repo file, policy files
+        included (plan 2026-12-02 A.7, F44/F55)."""
         roots = codex_ro.allowed_roots([], for_write=True)
-        self.assertIn(self.repo, roots)
+        self.assertNotIn(self.repo, roots)
+        self.assertIn(self.repo / ".claudex-tmp", roots)
 
     def test_an_explicit_scratch_dir_is_a_write_root_on_posix(self):
         """On POSIX, _is_private_dir() performs a real ancestor stat() check --
@@ -303,15 +318,18 @@ class WriteRootTests(unittest.TestCase):
             else:
                 os.environ[codex_ro.SCRATCH_DIR_ENV] = previous
 
-    def test_the_repo_is_still_a_write_root_when_the_scratch_dir_is_refused(self):
+    def test_claudex_tmp_is_still_a_write_root_when_the_scratch_dir_is_refused(self):
         """Positive control for the Windows refusal above: rejecting the named
         scratch dir must not take the legitimate write roots down with it.
+        2.8.0 (was test_the_repo_is_still_a_write_root_...): the legitimate root
+        inside the checkout is `<repo>/.claudex-tmp/`, never the repo itself.
         """
         previous = os.environ.get(codex_ro.SCRATCH_DIR_ENV)
         os.environ[codex_ro.SCRATCH_DIR_ENV] = str(self.extra)
         try:
             roots = codex_ro.allowed_roots([], for_write=True)
-            self.assertIn(self.repo, roots)
+            self.assertIn(self.repo / ".claudex-tmp", roots)
+            self.assertNotIn(self.repo, roots)
         finally:
             if previous is None:
                 os.environ.pop(codex_ro.SCRATCH_DIR_ENV, None)
@@ -1358,18 +1376,25 @@ class ResolveInRootsCwdFailureTests(unittest.TestCase):
 class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
     """--expect-workdir wired through main(): header, allowed_roots, out-file
     survival, the whole ordering. Codex itself never starts here -- find_codex
-    and Popen are faked (see _FakeCodexRun)."""
+    and Popen are faked (see _FakeCodexRun).
+
+    2.8.0: the cwd (repo) is no write root, so the out-file lives in a real
+    `<cwd>/.claudex-tmp/`."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cwd = Path(self.tmp.name).resolve()
+        (self.cwd / ".claudex-tmp").mkdir()
+        # A repo marker of its own, so a stray `.git` above the temp dir (found in WSL:
+        # /tmp/.git) cannot become the repo root and decide the result.
+        (self.cwd / ".git").mkdir()
         self.previous = Path.cwd()
         os.chdir(self.cwd)
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(lambda: os.chdir(self.previous))
 
     def test_t1_matching_cwd_lets_a_run_proceed(self):
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         with _FakeCodexRun():
             rc = codex_ro.main([
                 "--prompt", "x", "--out-file", str(out),
@@ -1379,7 +1404,7 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
         self.assertTrue(out.exists() and out.stat().st_size > 0)
 
     def test_t2_mismatched_expectation_refuses_before_any_codex_call(self):
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         with _FakeCodexRun() as fake:
             with self.assertRaises(SystemExit) as caught:
                 codex_ro.main([
@@ -1400,7 +1425,7 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
         green the whole time, which is why this one goes through main().
         "Flag given" is `is not None`, never truthiness.
         """
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         for value in ("", "   "):
             with self.subTest(value=repr(value)), _FakeCodexRun() as fake:
                 with self.assertRaises(SystemExit) as caught:
@@ -1412,7 +1437,7 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
                 self.assertEqual(fake.popen_calls, [], "an empty expectation must never reach Popen")
 
     def test_t8_a_refused_run_leaves_an_existing_out_file_untouched(self):
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         original = b"previous round's verdict, byte for byte"
         out.write_bytes(original)
         with self.assertRaises(SystemExit) as caught:
@@ -1425,15 +1450,13 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
         self.assertEqual(out.read_bytes(), original)
 
     def test_t9_the_header_names_the_cwd_and_the_repo_marker(self):
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         with _CapturedStdout() as captured, _FakeCodexRun():
             codex_ro.main(["--prompt", "x", "--out-file", str(out)])
         self.assertIn("cwd:", captured.text)
         self.assertIn(str(self.cwd), captured.text)
-        self.assertTrue(
-            "(git repo)" in captured.text or "(no git repo)" in captured.text,
-            captured.text,
-        )
+        # The cwd carries its own .git marker (setUp), so the header must say so.
+        self.assertIn("(git repo)", captured.text)
 
     def test_t18_allowed_roots_never_receives_the_expectation_value_as_extra(self):
         """When --expect-workdir matches, its string equals the real cwd's, so
@@ -1443,7 +1466,7 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
         opt-in/`extra` root -- that positional argument stays whatever
         --allow-path supplied (nothing, here), never the checked value.
         """
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         with unittest.mock.patch.object(
             codex_ro, "allowed_roots", wraps=codex_ro.allowed_roots
         ) as mock_roots, _FakeCodexRun():
@@ -1484,7 +1507,7 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
         return rc
 
     def test_t24_a_cwd_that_vanishes_soon_after_capture_never_raises_a_bare_exception(self):
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         real_cwd = str(self.cwd)
         calls = {"n": 0}
 
@@ -1512,7 +1535,8 @@ class ExpectWorkdirMainIntegrationTests(unittest.TestCase):
             raise OSError("cwd vanished after capture")
 
         with unittest.mock.patch.object(codex_ro.os, "getcwd", side_effect=fake_getcwd), _FakeCodexRun():
-            self._assert_no_bare_exception(["--prompt", "x", "--out-file", "relative-out.txt"])
+            self._assert_no_bare_exception(
+                ["--prompt", "x", "--out-file", str(Path(".claudex-tmp") / "relative-out.txt")])
 
 
 @PIN_RECORDED_MODEL
@@ -1523,6 +1547,8 @@ class ExpectWorkdirRegressionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cwd = Path(self.tmp.name).resolve()
+        (self.cwd / ".claudex-tmp").mkdir()
+        (self.cwd / ".git").mkdir()  # see ExpectWorkdirMainIntegrationTests.setUp
         self.previous = Path.cwd()
         os.chdir(self.cwd)
         self.addCleanup(self.tmp.cleanup)
@@ -1533,7 +1559,7 @@ class ExpectWorkdirRegressionTests(unittest.TestCase):
         self.assertNotIn("os.chdir(", source)
 
     def test_r1_popen_is_never_given_a_cwd_kwarg(self):
-        out = self.cwd / "out.txt"
+        out = self.cwd / ".claudex-tmp" / "out.txt"
         with _FakeCodexRun() as fake:
             codex_ro.main(["--prompt", "x", "--out-file", str(out)])
         self.assertTrue(fake.popen_calls)

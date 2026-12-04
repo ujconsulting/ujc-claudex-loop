@@ -18,7 +18,8 @@ DRIFT = REPO / "scripts" / "wrapper_drift.py"
 ORIGINALS = {WRAPPER: WRAPPER.read_bytes(), DRIFT: DRIFT.read_bytes()}
 SUITES = {
     WRAPPER: ["tests.test_codex_ro_260", "tests.test_codex_ro", "tests.test_gate_findings_260",
-              "tests.test_launch_260", "tests.test_gate_recheck1_260"],
+              "tests.test_launch_260", "tests.test_gate_recheck1_260",
+              "tests.test_codex_ro_trusted_search"],
     DRIFT: ["tests.test_wrapper_drift_260", "tests.test_wrapper_drift", "tests.test_gate_findings_260",
             "tests.test_gate_recheck1_260"],
 }
@@ -154,11 +155,19 @@ MUTANTS = [
      b'    if Path(launch[0]).suffix.lower() in (".cmd", ".bat"):\n',
      b'    if False:\n'),
     (WRAPPER, "the npm starter is used as is",
-     b"            launch = _node_launch(Path(starter))\n",
+     b"            launch = _node_launch(Path(starter), repo_root=repo_root, cwd=cwd)\n",
      b"            launch = [starter]\n"),
     (WRAPPER, "node beside the starter is ignored",
-     b"    node = str(beside) if beside.is_file() else shutil.which(\"node.exe\")\n",
-     b"    node = shutil.which(\"node.exe\")\n"),
+     b'    node = (_trusted_which("node.exe", repo_root=repo_root, _path=str(starter.parent), _cwd=cwd)\n'
+     b"            or ",
+     b"    node = (\n            "),
+    # --- H.2: trusted Codex search (F32, F52) ---
+    (WRAPPER, "codex.js is taken without its realpath check",
+     b'    script = _trusted_file_in(script_dir, "codex.js", repo_root=repo_root, cwd=cwd)\n',
+     b'    script = str(script_dir / "codex.js") if (script_dir / "codex.js").is_file() else None\n'),
+    (WRAPPER, "the repo is not excluded when the cwd is a subfolder",
+     b"        repo_root = _repo_root(resolved) or resolved\n",
+     b"        repo_root = resolved\n"),
     (WRAPPER, "the probe starts something else than the run",
      b"    cli_version = probe_cli_version(launch)\n",
      b"    cli_version = probe_cli_version([executable])\n"),
